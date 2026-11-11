@@ -6,7 +6,7 @@ Snowbot 是基于 [Bindu](https://github.com/WXB1870/bindu) 的扫雪机器人�
 
 ## 准备与构建
 
-完整 x86 部署环境为 **Ubuntu 24.04 / ROS 2 Jazzy / Python 3.12**，需预先准备 Pinocchio C++ 环境和设备权限。部署入口位于 [tools/deployment/deploy.py](tools/deployment/deploy.py)。
+通过统一的[部署入口](tools/deployment/deploy.py)准备依赖、生成底层源码并构建应用，按目标机器选择配方。
 
 ```bash
 git clone https://github.com/WXB1870/snowbot.git
@@ -20,7 +20,7 @@ python3 -m tools.deployment.deploy prepare --with-impedance
 python3 -m tools.deployment.deploy build
 ```
 
-上面的准备命令编入阻抗后端，与下文 `base` 的默认启动模式配套；仅位置控制可省略 `--with-impedance`，并以 `base --no-impedance` 启动。Orin 使用 `prepare --with-impedance --machine orin`。机器选择会被保存，后续构建复用。x86 与 Orin 的环境及验证结果分别核对。
+上面的准备命令编入阻抗后端，与下文 `base` 的默认启动模式配套；仅位置控制可省略 `--with-impedance`，并以 `base --no-impedance` 启动。Orin 使用 `prepare --with-impedance --machine orin`。机器选择会被保存，后续构建复用。
 
 默认部署产物在 `artifacts/robot/`，现场上层配置为 `upper/site.json`，底层参数为 `vendor-position.yaml`，配对版本与配置见 `deployment-manifest.json`。准备、构建与设备启动分开。
 

@@ -70,7 +70,7 @@
     "pdo_before_s": 10.0,
     "pdo_after_s": 30.0,
     "pdo_capacity": 1200,
-    "pdo_sample_hz": 100.0,
+    "pdo_sample_hz": 10.0,
     "queue_capacity": 8192,
     "chunk_bytes": 134217728
   },

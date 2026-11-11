@@ -477,18 +477,21 @@ class FaultWindowTests(unittest.TestCase):
             self.assertEqual(writer.status()['error'],'')
 
     def test_downsampling_never_hides_short_fault_or_recovery_from_the_monitor(self):
-        monitor=PdoMonitor();window=FaultWindow(self.writer)
-        for tick in range(100):
-            packet=frame(sample=tick+1,stamp=10.+tick*.001)
-            if tick==1:packet['wkc']=1
-            health=monitor.receive(packet,packet['stamp'],tick*.001)
-            window.update(health,tick*.001,dict(seq=tick))
-        self.assertEqual(monitor.result['pdo_sample'],100)
-        observed=[r['data']['seq'] for r in self.records('pdo-observation')]
-        self.assertIn(1,observed)
-        self.assertIn(2,observed)
-        self.assertLess(len(window.ring),15)
-        self.assertGreater(window.sampled_out,80)
+        for sample_hz in (10.,100.):
+            with self.subTest(sample_hz=sample_hz):
+                writer=Writer();monitor=PdoMonitor()
+                window=FaultWindow(writer,sample_hz=sample_hz)
+                for tick in range(100):
+                    packet=frame(sample=tick+1,stamp=10.+tick*.001)
+                    if tick==1:packet['wkc']=1
+                    health=monitor.receive(packet,packet['stamp'],tick*.001)
+                    window.update(health,tick*.001,dict(seq=tick))
+                self.assertEqual(monitor.result['pdo_sample'],100)
+                observed=[r['data']['seq'] for stream,r in writer.records if stream=='pdo-observation']
+                self.assertIn(1,observed)
+                self.assertIn(2,observed)
+                self.assertLess(len(window.ring),15)
+                self.assertGreater(window.sampled_out,80)
 
     def test_output_validity_and_trajectory_phase_changes_bypass_window_sampling(self):
         window=FaultWindow(self.writer)
