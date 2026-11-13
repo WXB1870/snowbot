@@ -48,6 +48,7 @@ python3 -m tools.deployment.deploy build
 |---|---|
 | 真机／仿真装配、启动组件 | [config/deployments/](src/snowbot_bringup/config/deployments/) |
 | Orin 网卡、ROS 域、VR 端口与 TLS 路径 | [machines/orin.json](src/snowbot_bringup/config/deployments/machines/orin.json) |
+| Thor 分机 VR 的 Humble 容器依赖 | [Dockerfile.upper-humble](tools/deployment/Dockerfile.upper-humble) |
 | 输入有效期、双手配对、求解超时、执行时序与诊断 | [runtime_parameters.json](src/snowbot_bringup/config/robots/snowbot/runtime_parameters.json) |
 | 准备姿态、按钮流程与握持确认 | [teleop.json](src/snowbot_bringup/config/robots/snowbot/teleop.json) |
 | 夹爪、底盘 | [grippers.json](src/snowbot_bringup/config/robots/snowbot/grippers.json)、[snowbot_base.json](src/snowbot_bringup/config/robots/snowbot/snowbot_base.json) |
