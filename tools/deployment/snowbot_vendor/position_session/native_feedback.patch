@@ -181,7 +181,7 @@
   const auto now=this->now().nanoseconds();const auto steady=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();const auto m=position_session::meta(packet->meta);
 - if(!position_ready()){position_gate_.interrupt();position_rejection_=position_wait_reason_;return;}
 + if(!position_ready()){position_log_interrupt("command_not_ready");position_gate_.interrupt();position_rejection_=position_wait_reason_;return;}
-  if(packet->meta.feedback_boot_id!=position_feedback_.boot || packet->meta.feedback_sample<position_feedback_.ready_sample || packet->meta.feedback_sample>position_feedback_.sample || m.stamp<position_feedback_.ready_ros){position_rejection_="feedback_baseline_mismatch";return;}
+  if(packet->meta.feedback_boot_id!=position_feedback_.boot || packet->meta.feedback_sample<position_feedback_.ready_sample || (m.operation!=2 && packet->meta.feedback_sample>position_feedback_.sample) || m.stamp<position_feedback_.ready_ros){position_rejection_="feedback_baseline_mismatch";return;}
 @@ -1535,2 +1567,38 @@
   position_gate_.commit(m,now,steady);position_meta_=packet->meta;position_trajectory_=packet->trajectory;position_target_packet_=packet;position_rejection_.clear();
 + // A validated PAUSE must reach the servo before the next dynamics cycle.

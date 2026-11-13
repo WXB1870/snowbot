@@ -367,7 +367,8 @@ struct ServoAdmissionState {
   if(!startup || !mode_free)return "startup_shutdown_or_mode_conflict";
   if(!policy)return "stop_policy_unconfirmed";
   if(!feedback.fresh(ros,steady))return "feedback_or_drive_invalid";
-  if(command.feedback_boot!=feedback.boot || command.feedback_sample<feedback.ready_sample || command.feedback_sample>feedback.sample || source.stamp<feedback.ready_ros)return "feedback_baseline_mismatch";
+  // PAUSE brakes the local reference, independent of feedback delivery order.
+  if(command.feedback_boot!=feedback.boot || command.feedback_sample<feedback.ready_sample || (source.operation!=2 && command.feedback_sample>feedback.sample) || source.stamp<feedback.ready_ros)return "feedback_baseline_mismatch";
   if(rejected.blocks(source))return rejected.reason.c_str();
   const bool derived=source==gate.last();
   if(derived!=command.derived)return "admission_source_changed";

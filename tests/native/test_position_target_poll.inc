@@ -55,7 +55,11 @@ void check_target_production(){
  }
  // PAUSE supersedes an in-flight ordinary generation. New ordinary targets cannot replace it.
  auto ordinary=packet(seq++);inspect_hold=true;inspect_entered=false;node.position_submit(ordinary);while(!inspect_entered.load())std::this_thread::yield();
- auto pause=packet(seq++,2);node.position_submit(pause);const auto barrier=node.position_target_barrier_;
+ auto pause=packet(seq++,2);
+ // The sender's feedback callback can lead this receiver. PAUSE must still
+ // supersede the pending motion without altering its identity or deadline.
+ pause->meta.feedback_sample+=1000;
+ node.position_submit(pause);const auto barrier=node.position_target_barrier_;
  for(unsigned i=0;i<12;++i)node.position_submit(packet(seq++));
  assert(node.position_target_pending_==pause&&node.position_target_barrier_==barrier);inspect_hold=false;drain();
  assert(node.position_gate_.last().operation==2&&node.position_gate_.last().sequence==pause->meta.sequence);

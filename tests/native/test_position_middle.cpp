@@ -135,6 +135,24 @@ void check_middle_session(){
   blocked.position_callback(pause);
   assert(blocked.immediate_forwards==0 && blocked.native_dispatches==1);
  }
+ // PAUSE uses the current local reference; its sender may already have a
+ // newer sample on the independent feedback subscription. Motion still waits.
+ for(unsigned scenario=0;scenario<5;++scenario){
+  ArmCtlNode receiver;auto take=std::make_shared<Packet>();receiver.position_callback(take);
+  auto pause=std::make_shared<Packet>(*take);pause->meta.operation=2;++pause->meta.sequence;
+  pause->meta.expires_at_ns=pause->meta.source_stamp_ns+2000000000;
+  pause->meta.feedback_sample=receiver.position_feedback_.sample+1;
+  if(scenario==1){pause->meta.operation=0;pause->meta.expires_at_ns=pause->meta.source_stamp_ns+1500000000;}
+  if(scenario==2)++pause->meta.feedback_boot_id;
+  if(scenario==3)pause->meta.feedback_sample=0;
+  if(scenario==4)pause->meta.source_stamp_ns=receiver.position_feedback_.ready_ros-1;
+  receiver.position_callback(pause);
+  if(scenario==0){
+   assert(receiver.position_rejection_.empty()&&receiver.immediate_forwards==1);
+   assert(receiver.position_gate_.last().sequence==pause->meta.sequence&&
+          receiver.position_gate_.last().expires==pause->meta.expires_at_ns);
+  }else assert(receiver.position_rejection_=="feedback_baseline_mismatch"&&receiver.immediate_forwards==0);
+ }
  std::cerr<<"PASS actual middle session callback rejects retired modes and forwards v3 takeover/target/PAUSE with original deadlines and waist targets\n";
 }
 #endif

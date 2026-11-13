@@ -452,7 +452,7 @@
 + if(packet->meta.reference_mode!=2){position_rejection_="reference_mode_conflict";return;}
 + const auto now=this->now().nanoseconds();const auto steady=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();const auto m=position_session::meta(packet->meta);
 + if(!position_ready()){position_gate_.interrupt();position_rejection_=position_wait_reason_;return;}
-+ if(packet->meta.feedback_boot_id!=position_feedback_.boot || packet->meta.feedback_sample<position_feedback_.ready_sample || packet->meta.feedback_sample>position_feedback_.sample || m.stamp<position_feedback_.ready_ros){position_rejection_="feedback_baseline_mismatch";return;}
++ if(packet->meta.feedback_boot_id!=position_feedback_.boot || packet->meta.feedback_sample<position_feedback_.ready_sample || (m.operation!=2 && packet->meta.feedback_sample>position_feedback_.sample) || m.stamp<position_feedback_.ready_ros){position_rejection_="feedback_baseline_mismatch";return;}
 + if(packet->meta.middle_instance_id!=position_instance_id_){position_rejection_="middle_instance_mismatch";return;}
 +
 + if(ifInitTemp||checkTemp||!position_feedback_.fresh(now,steady)){position_rejection_="startup_feedback_or_drive_invalid";return;}
@@ -641,7 +641,7 @@
 + const auto m=position_session::meta(packet->meta);
 + if(!position_ready()){position_gate_.interrupt();position_rejection_=position_wait_reason_;return;}
 + if(packet->meta.middle_instance_id!=position_middle_instance_){position_rejection_="middle_instance_mismatch";return;}
-+ if(packet->meta.feedback_boot_id!=position_feedback_.boot || packet->meta.feedback_sample<position_feedback_.ready_sample || packet->meta.feedback_sample>position_feedback_.sample || m.stamp<position_feedback_.ready_ros){position_rejection_="feedback_baseline_mismatch";return;}
++ if(packet->meta.feedback_boot_id!=position_feedback_.boot || packet->meta.feedback_sample<position_feedback_.ready_sample || (m.operation!=2 && packet->meta.feedback_sample>position_feedback_.sample) || m.stamp<position_feedback_.ready_ros){position_rejection_="feedback_baseline_mismatch";return;}
 +
 + if(control_source_!=ControlSource::Topic || ifInitTemp || ifForceToRetZero){position_rejection_="startup_or_source_not_ready";return;}
 + if(!position_feedback_.fresh(now,steady)){position_rejection_="feedback_or_drive_invalid";return;}
