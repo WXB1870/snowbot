@@ -245,7 +245,7 @@ void tool_reference_reserve(){
  auto stop=TrajectoryQueue::prepare_target(wire,pause,snapshot,goal);
  assert(stop->inner_reference);check(*stop->segment);
  // Recorded old reference is inside the hard bound but outside the reserve.
- snapshot.q[9]=-.5945798405189285;snapshot.v.fill(0.);snapshot.a.fill(0.);
+ snapshot.q[9]=lower[9]+margin-.001;snapshot.v.fill(0.);snapshot.a.fill(0.);
  rejects([&]{TrajectoryQueue::prepare_target(wire,pause,snapshot,snapshot.q);});
  // An explicit new ordinary takeover keeps the existing inward A recovery path.
  Meta recovery{921,1,stop_at,stop_at+300000000,1};wire.segment_id=1;
