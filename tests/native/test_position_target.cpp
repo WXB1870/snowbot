@@ -444,4 +444,55 @@ void held_replay_offset(){
  }
  std::cout<<"PASS held replay nominal offset accepts observed error and +/-1 degree; larger offsets rejected\n";
 }
-int main(int argc,char** argv){if(argc==2&&std::string(argv[1])=="--ttl"){target_pause_window();return 0;}held_replay_offset();if(argc==2&&std::string(argv[1])=="--held-offset")return 0;check_prepared_replay_recipes();if(argc>1)return replay_targets(argc==2,argc>3&&std::string(argv[3])=="--trace");independent_waist_timing();tool_reference_reserve();rigid_reference_recipe();target_trend_history();configurable_target_tuning();velocity_target_generation();allowed_limit_seeds();stream(20,false);stream(10,false);stream(20,true);stream(10,true);stale_and_invalid();target_pause_window();}
+void field_waist_merge(){
+ // Orin vr_4686e6872926, seq519: a certified brake contains sub-nanosecond
+ // phases. Refitting endpoint q/v/a when joining groups rejected this input.
+ using namespace bindu::execution;
+ Wire wire;wire.segment_id=519;
+ wire.max_velocity={1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,0.6,0.6};
+ wire.max_acceleration={4.5,4.5,4.5,4.5,4.5,4.5,4.5,4.5,4.5,4.5,4.5,4.5,4.5,4.5,3.6,3.6};
+ wire.max_jerk={162.0,162.0,162.0,162.0,162.0,162.0,162.0,162.0,162.0,162.0,162.0,162.0,162.0,162.0,259.2,259.2};
+ Meta source{1794539686732609024,519,1794539705523719168,1794539707023719168,0};
+ TargetSnapshot snapshot;snapshot.valid=true;
+ snapshot.q={-0.4986129464870928,0.48609403507677573,0.6045184362399391,-0.7747257383355848,-1.0106307861768211,0.28419300519015456,1.2920171955969086,0.06946056336164472,-0.7473123073577882,-0.2956268489360809,0.06773483753204346,0.16912138462066648,-0.07880826294422148,0.8689042329788242,-0.19658923149108887,0.0499262809753418};
+ snapshot.v={-0.47811133542827305,0.25776167461504124,0.4446900817124788,-0.08161926779109983,0.4309885820269663,-0.5742889353411177,0.5552831776567604,1.287526214727615e-16,5.972937907274406e-15,0.0,0.0,0.0,0.0,-2.0625420596346164e-14,0.0,0.0};
+ snapshot.a={-4.05478569960665,2.742438310840239,3.450106981077762,-0.3994591792094896,2.8057234930018495,-3.6798774917413577,3.127274111414647,9.59976159016729e-15,3.6640723054523735e-14,0.0,0.0,0.0,0.0,-9.58101026029587e-14,0.0,0.0};
+ snapshot.effective_ros=1794539705627640859;
+ snapshot.trend.goal={-0.5102657388120584,0.48729583013133204,0.6175367631332931,-0.7772083132357038,-1.0276225318132903,0.2773644363880158,1.2884125175709962,0.06946056336164474,-0.7473123073577881,-0.29562684893608093,0.06773483753204346,0.1691213846206665,-0.0788082629442215,0.8689042329788208,-0.19658923149108887,0.0499262809753418};
+ snapshot.trend.velocity={-0.5637145382197322,0.3604218356377706,0.4897748193636878,-0.07786427487747143,0.6114885911113767,-0.6536293973881686,0.6536293973586614,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0};
+ snapshot.trend.stamp=1794539705479993600;snapshot.trend.session=source.session;
+ const std::array<double,16> goal={-0.5261501475286432,0.4884896106797677,0.6259792676465435,-0.7823985473607974,-1.0168700006308022,0.24347302675247193,1.3100706233274617,0.06946056336164474,-0.7473123073577881,-0.29562684893608093,0.06773483753204346,0.1691213846206665,-0.0788082629442215,0.8689042329788208,-0.19658923149108887,0.0499262809753418};
+ TargetTuning tuning;tuning.separate_waist=true;
+ auto ready=TrajectoryQueue::prepare_target(wire,source,snapshot,goal,1.25,4.5,259.2,tuning);
+ assert(ready->source.expires==source.expires&&ready->segment->pieces()>2);
+ JointLimits limits;std::vector<double> hint;
+ const double dt=(source.stamp-snapshot.trend.stamp)*1e-9;
+ for(unsigned i=0;i<16;++i){
+  limits.push_back({lower[i],upper[i],wire.max_velocity[i],wire.max_acceleration[i],wire.max_jerk[i]});
+  const double raw=std::clamp((goal[i]-snapshot.trend.goal[i])/dt,-.8*wire.max_velocity[i],.8*wire.max_velocity[i]);
+  hint.push_back(goal[i]==snapshot.trend.goal[i]?0.:snapshot.trend.velocity[i]+dt/(dt+.04)*(raw-snapshot.trend.velocity[i]));
+ }
+ std::array<PreparedSegment,2> groups;
+ for(unsigned g=0;g<2;++g){
+  const unsigned first=g?14:0,last=g?16:14;
+  JointState seed;
+  for(unsigned i=first;i<last;++i){seed.q.push_back(snapshot.q[i]);seed.v.push_back(snapshot.v[i]);seed.a.push_back(snapshot.a[i]);seed.j.push_back(0.);}
+  groups[g]=PreparedSegment::tracking_target(JointLimits(limits.begin()+first,limits.begin()+last),seed,
+    std::vector<double>(goal.begin()+first,goal.begin()+last),std::vector<double>(hint.begin()+first,hint.begin()+last),0.,30.,5.);
+ }
+ for(const auto& piece:ready->segment->describe())for(double t:{piece.start,piece.start+piece.duration/2,piece.start+piece.duration}){
+  const auto actual=ready->segment->sample(t);
+  for(unsigned g=0;g<2;++g){const auto expected=groups[g].sample(t);const unsigned first=g?14:0;
+   for(unsigned i=0;i<expected.q.size();++i){
+    assert(std::abs(actual.q[first+i]-expected.q[i])<1e-12);
+    assert(std::abs(actual.v[first+i]-expected.v[i])<1e-10);
+    assert(std::abs(actual.a[first+i]-expected.a[i])<1e-9);
+    // Jerk may jump at exact phase boundaries; compare only interiors.
+    if(t>piece.start&&t<piece.start+piece.duration)assert(std::abs(actual.j[first+i]-expected.j[i])<1e-8);
+    assert(std::abs(actual.j[first+i])<=limits[first+i].jerk+1e-8);
+   }
+  }
+ }
+ std::cout<<"FIELD_WAIST_MERGE_OK pieces="<<ready->segment->pieces()<<" original_expiry=1\n";
+}
+int main(int argc,char** argv){if(argc==2&&std::string(argv[1])=="--waist-field"){field_waist_merge();return 0;}if(argc==2&&std::string(argv[1])=="--ttl"){target_pause_window();return 0;}held_replay_offset();if(argc==2&&std::string(argv[1])=="--held-offset")return 0;check_prepared_replay_recipes();if(argc>1)return replay_targets(argc==2,argc>3&&std::string(argv[3])=="--trace");field_waist_merge();independent_waist_timing();tool_reference_reserve();rigid_reference_recipe();target_trend_history();configurable_target_tuning();velocity_target_generation();allowed_limit_seeds();stream(20,false);stream(10,false);stream(20,true);stream(10,true);stale_and_invalid();target_pause_window();}
