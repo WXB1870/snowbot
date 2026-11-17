@@ -148,7 +148,8 @@ class PicoNode(RuntimeNode):
             from snowbot_teleop.replay import replay_graph, NAMES
             self.primitive_library = resource_file(self.cfg['primitive_library'])
             library, _, _ = replay_graph(self.primitive_library, 1., None, 0.)
-            self.prepare_positions = dict(zip(NAMES, library['nodes'][library['home_node']]))
+            self.prepare_positions = (self.cfg.get('prepare_positions_rad') or
+                dict(zip(NAMES, library['nodes'][library['home_node']])))
         prepare_names=[n for g in self.tool_cfg['resource_groups'] for n in self.profile.groups[g]]
         if self.prepare_positions is not None and (not set(prepare_names)<=set(self.prepare_positions) or any(
                 not math.isfinite(self.prepare_positions[n]) or
@@ -1319,9 +1320,9 @@ class PicoNode(RuntimeNode):
             self.current(intent)
             read_only=intent.operation in ('prepare','confirm_tool','follow','select_mode')
             if intent.operation=='prepare':
-                # A targets the configured ready pose; held-node returns use the certified graph.
+                # An explicit A target takes precedence over the library home.
                 if not self.position_contract and self.control.load!='empty':raise RuntimeError('PICO_PREPARE_REQUIRES_EMPTY')
-                if getattr(self,'primitive_library',None):
+                if getattr(self,'primitive_library',None) and not self.cfg.get('prepare_positions_rad'):
                     read_only=False
                     primitive_done=await self.prepare_primitive(intent)
                 else:

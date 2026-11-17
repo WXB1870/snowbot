@@ -901,7 +901,8 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 node=self.production('perform');node.position_contract=True;node.prepare_position_tolerance=.035
                 node.control=S(complete=Mock());node.current=Mock();node.cancel_tool=AsyncMock()
                 node.validate_prepare=AsyncMock(return_value={'joint':.2});node.reading=lambda:(None,{'joint':.2-error})
-                node.prepare_recovery=None;node.cfg={'prepare_duration':12.};node.simulation_demo=False
+                node.prepare_recovery=None;node.cfg={'prepare_duration':12.,'prepare_positions_rad':{'joint':.2}};node.simulation_demo=False
+                node.primitive_library='library';node.prepare_primitive=AsyncMock(side_effect=AssertionError('old home target'))
                 node.move=AsyncMock();node.now=lambda:0.;node.event=Mock();node.simulation=False
                 node.execution_mode='impedance'
                 node.prepare_hold_reference=AsyncMock(return_value={'positions':{'joint':.2}})
@@ -926,10 +927,11 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         init = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == '__init__')
         block = next(n for n in init.body if isinstance(n, ast.If) and
                      "self.cfg.get('primitive_library')" in ast.unparse(n.test))
-        node = S(position_contract=True, cfg={'primitive_library': str(library)})
-        exec(compile(ast.Module(body=[block], type_ignores=[]), '<primitive-init>', 'exec'), {'self': node})
-        self.assertEqual(node.prepare_positions, dict(zip(NAMES, manifest['nodes'][manifest['home_node']])))
-        self.assertFalse(hasattr(node, 'primitive_grasp_guard'))
+        for target in (None,dict.fromkeys(NAMES,.1)):
+            node = S(position_contract=True, cfg={'primitive_library': str(library),'prepare_positions_rad':target})
+            exec(compile(ast.Module(body=[block], type_ignores=[]), '<primitive-init>', 'exec'), {'self': node})
+            self.assertEqual(node.prepare_positions, target or dict(zip(NAMES, manifest['nodes'][manifest['home_node']])))
+            self.assertFalse(hasattr(node, 'primitive_grasp_guard'))
 
     async def test_primitive_a_uses_dynamic_prepare_when_start_is_not_a_certified_node(self):
         from types import SimpleNamespace as S
