@@ -37,7 +37,7 @@
   "position_scale": 1.0,
   "vr_tool_mapping": "hand_line_midpoint",
   "vr_ground_limit": {
-    "max_penetration_m": 0.03
+    "max_penetration_m": -0.1
   },
   "operator_yaw_rad": 0.0,
   "sample_period": 0.01,
