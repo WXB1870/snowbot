@@ -3,6 +3,7 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -22,6 +23,8 @@ MACHINES = CONFIG/'deployments/machines'
 SERVO_DEFAULTS = ROBOT_CONFIG/'devices/target_stream.yaml'
 RUNTIME_CONFIG_KEYS = ('parameters_config', 'pico_config', 'gripper_config', 'base_config')
 PACKAGE_CONFIG = 'package://snowbot_bringup/config/'
+BASE_LIMITS = ('max_linear_m_s', 'max_angular_rad_s', 'linear_acceleration_m_s2', 'angular_acceleration_rad_s2')
+TRAJECTORY_LIMITS = ('trajectory_max_velocity', 'trajectory_max_acceleration', 'trajectory_max_jerk')
 TARGETS = ('snowbot_servo_control', 'snowbot_dual_arm_control', 'robot_control')
 
 
@@ -77,12 +80,56 @@ def machine_site(config, *, source_configs=False):
     return site
 
 
+def machine_overrides(config, group, allowed):
+    overrides = config.get(group, {})
+    if not isinstance(overrides, dict) or overrides.keys()-set(allowed):
+        raise ValueError('SNOWBOT_MACHINE_OVERRIDE:'+group)
+    values = {}
+    for key, value in overrides.items():
+        try:
+            number = float(value) if type(value) in (int, float) else math.nan
+        except OverflowError:
+            number = math.nan
+        if not 0 < number < math.inf:
+            raise ValueError('SNOWBOT_MACHINE_OVERRIDE:'+group+'.'+key)
+        values[key] = number
+    return values
+
+
+def write_runtime_overrides(source, output, group, overrides):
+    if not overrides:
+        return source
+    data = json.loads(Path(source).read_text())
+    selected = data.get('remote_vr', data)
+    selected.setdefault(group, {}).update(overrides)
+    output.write_text(json.dumps(data, ensure_ascii=False, indent=2)+'\n')
+    return output
+
+
+def write_machine_site(path, site, config):
+    arguments = site['arguments'].copy()
+    base = machine_overrides(config, 'base_overrides', BASE_LIMITS)
+    tool = machine_overrides(config, 'tool_overrides', ('position_scale',))
+    if base:
+        data = json.loads(Path(arguments['base_config']).read_text())
+        data.update(base)
+        output = path.with_name('base.json')
+        output.write_text(json.dumps(data, ensure_ascii=False, indent=2)+'\n')
+        arguments['base_config'] = str(output)
+    arguments['parameters_config'] = str(write_runtime_overrides(
+        arguments['parameters_config'], path.with_name('runtime_parameters.json'), 'teleop', tool))
+    path.write_text(json.dumps(dict(site, arguments=arguments), indent=2)+'\n')
+
+
 def servo_parameters(config):
-    parameters = SERVO_DEFAULTS.read_text().rstrip()+'\n'
-    parameters += '    ethercat_interface: '+json.dumps(config['ethercat_interface'])+'\n'
+    import yaml
+    document = yaml.safe_load(SERVO_DEFAULTS.read_text())
+    parameters = document['/servo_node']['ros__parameters']
+    parameters.update(machine_overrides(config, 'servo_overrides', TRAJECTORY_LIMITS))
+    parameters['ethercat_interface'] = config['ethercat_interface']
     if config.get('position_control_fifo'):
-        parameters += '    position_control_fifo: true\n'
-    return parameters
+        parameters['position_control_fifo'] = True
+    return yaml.safe_dump(document, sort_keys=False)
 
 
 def configure_machine(workspace, name, config):
@@ -91,9 +138,10 @@ def configure_machine(workspace, name, config):
     profile = workspace/'upper/deployment.json'
     data = json.loads(profile.read_text())
     data['machine_profile'] = name
+    parameters = servo_parameters(config)
+    write_machine_site(workspace/'upper/site.json', machine_site(config, source_configs=True), config)
+    (workspace/'vendor-position.yaml').write_text(parameters)
     profile.write_text(json.dumps(data, indent=2)+'\n')
-    (workspace/'upper/site.json').write_text(json.dumps(machine_site(config), indent=2)+'\n')
-    (workspace/'vendor-position.yaml').write_text(servo_parameters(config))
 
 
 def migrate_legacy_site_paths(workspace):
@@ -232,11 +280,12 @@ def start_vr(bindu, workspace, machine_name, machine, *args, replace=False):
     options.add_argument('--check', action='store_true')
     options.add_argument('--declare-load')
     parsed, _ = options.parse_known_args(args)
-    launch_args = [*args, '--ground-clearance-source', str(clearance_source)]
+    launch_args = [*args, '--ground-clearance-source', str(clearance_source),
+                   '--machine-config-source', str(machine_path)]
     if parsed.check or parsed.declare_load:
         with tempfile.TemporaryDirectory(prefix='vr-config-', dir=workspace/'upper') as tmp:
             recipe = Path(tmp)/'site.json'
-            recipe.write_text(json.dumps(site, indent=2)+'\n')
+            write_machine_site(recipe, site, machine)
             return run_managed_vr(bindu, workspace, recipe, runtime_sources, launch_args)
     run_id = parsed.run_id or 'vr_'+time.strftime('%Y%m%d-%H%M%S')+f'-{os.getpid()}'
     if not re.fullmatch('[A-Za-z0-9_-]+', run_id):
@@ -244,7 +293,7 @@ def start_vr(bindu, workspace, machine_name, machine, *args, replace=False):
     output = (parsed.output or workspace/'runs/vr'/run_id).resolve()
     output.mkdir(parents=True, exist_ok=False)
     recipe = output/'site.json'
-    recipe.write_text(json.dumps(site, indent=2)+'\n')
+    write_machine_site(recipe, site, machine)
     return run_managed_vr(bindu, workspace, recipe, runtime_sources,
                           [*launch_args, '--run-id', run_id, '--output', str(output)], replace=replace)
 
@@ -912,8 +961,7 @@ def executor_command(files, settings, runs, execution_mode, namespace):
             'parameters_config:='+str(files['parameters_config']),
             'gripper_config:='+str(files['gripper_config']),
             'execution_mode:='+execution_mode, 'command_enabled:=true',
-            *[f'{key}:={settings[key]}' for key in
-              ('trajectory_max_velocity', 'trajectory_max_acceleration', 'trajectory_max_jerk')],
+            *[f'{key}:={settings[key]}' for key in TRAJECTORY_LIMITS],
             'recording_mode:=compact', 'output:='+str(runs)]
 
 
@@ -988,7 +1036,6 @@ def operator(bindu, workspace, frontend, *, home=False, machine_name=None, machi
             namespace = site['namespace'].strip('/')
             lock = startup_lock(int(os.environ.get('ROS_DOMAIN_ID', '0')), namespace)
             stamp = time.strftime('%Y%m%d-%H%M%S')+f'-{os.getpid()}'
-            settings = load_parameters(files['parameters_config'])
             runs = workspace/'primitive-runs'
             logdir = workspace/'startup-logs'/('replay-'+stamp)
             child_env = None
@@ -996,6 +1043,13 @@ def operator(bindu, workspace, frontend, *, home=False, machine_name=None, machi
                 logdir = runs = workspace/'runs/replay'/stamp
                 logdir.mkdir(parents=True, exist_ok=False)
                 child_env = dict(os.environ, ROS_LOG_DIR=str(logdir/'ros-log'))
+                files['parameters_config'] = write_runtime_overrides(
+                    files['parameters_config'], logdir/'runtime_parameters.json', 'replay',
+                    machine_overrides(machine, 'replay_overrides', TRAJECTORY_LIMITS))
+            else:
+                runs.mkdir(parents=True, exist_ok=True)
+            settings = load_parameters(files['parameters_config'])
+            if machine_name:
                 sources = {*files.values(), MACHINES/(machine_name+'.json'),
                            MACHINES.parent/'snowbot_vr_real.json'}
                 (logdir/'session.json').write_text(json.dumps(dict(
@@ -1003,8 +1057,6 @@ def operator(bindu, workspace, frontend, *, home=False, machine_name=None, machi
                     domain_id=int(os.environ.get('ROS_DOMAIN_ID','0')),
                     runtime_parameters=settings, sources={str(p):digest(p) for p in sorted(sources)}),
                     indent=2)+'\n')
-            else:
-                runs.mkdir(parents=True, exist_ok=True)
             print(f'LOGS {logdir}', flush=True)
             writer = DiagnosticWriter(logdir/'process-output.jsonl', echo=ServiceConsole())
             def event(msg):

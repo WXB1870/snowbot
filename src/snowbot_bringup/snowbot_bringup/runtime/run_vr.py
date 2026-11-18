@@ -84,6 +84,8 @@ def check(args):
     from snowbot_bringup.runtime.runtime_check import check_runtime
     report = check_runtime(args.deployment, robot)
     report['runtime_parameters'] = dict(path=args.deployment['parameters_config'], values=args.runtime_parameters)
+    if getattr(args, 'machine_config_source', None):
+        report['machine_config'] = str(args.machine_config_source)
     limit = ground_clearance_record(args, robot, args.config)
     if limit:
         report['vr_ground_limit'] = limit
@@ -157,6 +159,8 @@ def run(args):
     manifest = dict(schema=1, run_id=args.run_id, started_at=time.time(),
         phase='preflight', domain_id=args.domain_id, namespace=args.namespace,
         effective_arguments=dict(args.deployment))
+    if getattr(args, 'machine_config_source', None):
+        manifest['machine_config'] = str(args.machine_config_source)
     path = args.output/'session.json'
 
     def save():
@@ -360,6 +364,7 @@ def parse_args(argv=None):
                         help='完整保留观察端收到的VR输入与计时，供离线回放；其他诊断仍抽样')
     parser.add_argument('--check', action='store_true', help='显式检查环境、配置和证书')
     parser.add_argument('--ground-clearance-source', type=Path, help=argparse.SUPPRESS)
+    parser.add_argument('--machine-config-source', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--check-robot', action='store_true', help='配合 --check，只读核对机器人端点、实测反馈和保护状态')
     parser.add_argument('--enable-commands', action='store_true',
                         help='为本次真机位置或阻抗会话开放运动写入；由实际节点检查就绪，不修改现场配方')

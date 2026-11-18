@@ -94,7 +94,9 @@ def load_parameters(path=None):
         if not isinstance(layer, dict) or set(layer)-set(_FIELDS):
             raise ValueError('SNOWBOT_PARAMETERS_SCHEMA')
         for group, values in layer.items():
-            allowed = set(result[group])
+            allowed = set(_FIELDS[group])
+            if group == 'teleop':
+                allowed.add('position_scale')
             if not isinstance(values, dict) or set(values)-allowed:
                 raise ValueError('SNOWBOT_PARAMETERS_GROUP:'+group)
             result[group].update(values)
@@ -170,9 +172,12 @@ def apply_deployment_ground_clearance(node, config):
 
 
 def apply_tool_timing(config, parameters):
-    """Apply the selected site timing before constructing sessions and workers."""
+    """Apply tool runtime settings."""
     from bindu_contracts.teleoperation import tool_with_timing
-    result = tool_with_timing(config, parameters['teleop'], parameters['solver'])
+    teleop = parameters['teleop']
+    result = tool_with_timing(config, teleop, parameters['solver'])
+    if 'position_scale' in teleop:
+        result['position_scale'] = teleop['position_scale']
     result['lease_renewal_period_s'] = parameters['pico']['renewal_period_s']
     result['lease_renewal_timeout_s'] = parameters['pico']['renewal_timeout_s']
     result['stop_renewal_period_s'] = parameters['pico']['stop_renewal_period_s']

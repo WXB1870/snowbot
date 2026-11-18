@@ -184,7 +184,11 @@ class RuntimeParameterTests(unittest.TestCase):
 
         _, machine = deploy.machine_config(deploy.ROOT, 'orin')
         recipe = deploy.machine_site(machine, source_configs=True)
-        config = json.loads(Path(recipe['arguments']['base_config']).read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'site.json'
+            deploy.write_machine_site(path, recipe, machine)
+            arguments = json.loads(path.read_text())['arguments']
+            config = json.loads(Path(arguments['base_config']).read_text())
         for stick, expected in ((1., .5), (-1., -.5)):
             with self.subTest(stick=stick):
                 base = BaseTeleop(config)

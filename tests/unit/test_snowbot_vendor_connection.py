@@ -352,6 +352,7 @@ class DeploymentEntryTests(unittest.TestCase):
             self.assertEqual(json.loads(site_path.read_text())['arguments'][key], .05)
 
     def test_orin_profile_generates_versioned_site_and_vendor_defaults(self):
+        import yaml
         from tools.deployment import deploy
         with tempfile.TemporaryDirectory() as tmp:
             workspace=Path(tmp);upper=workspace/'upper';upper.mkdir()
@@ -369,12 +370,14 @@ class DeploymentEntryTests(unittest.TestCase):
             self.assertFalse(args['command_enabled'])
             self.assertEqual(args['trajectory_max_velocity'],1.0)
             self.assertEqual(args['key_file'],str(Path.home()/'.local/share/snowbot-vr/tls/server.key'))
-            parameters=(workspace/'vendor-position.yaml').read_text()
-            common=deploy.SERVO_DEFAULTS.read_text().rstrip()+'\n'
-            self.assertEqual(parameters,common+'    ethercat_interface: "enP5p3s0"\n    position_control_fifo: true\n')
+            common = yaml.safe_load(deploy.SERVO_DEFAULTS.read_text())
+            common['/servo_node']['ros__parameters'].update(
+                ethercat_interface='enP5p3s0', position_control_fifo=True)
+            self.assertEqual(yaml.safe_load((workspace/'vendor-position.yaml').read_text()), common)
             self.assertEqual(args['vr_min_ground_clearance_m'], 0.0)
 
     def test_managed_vr_uses_source_value_for_preflight_and_next_launch(self):
+        from snowbot_hardware.parameters import apply_tool_timing, load_parameters
         from unittest.mock import patch
         from tools.deployment import deploy
         with tempfile.TemporaryDirectory() as tmp:
@@ -393,7 +396,10 @@ class DeploymentEntryTests(unittest.TestCase):
             records = []
 
             def launch(bindu, selected_workspace, recipe, runtime_sources, args, **kwargs):
-                records.append((recipe, json.loads(recipe.read_text())['arguments'], args))
+                selected = json.loads(recipe.read_text())['arguments']
+                base = json.loads(Path(selected['base_config']).read_text())
+                tool = apply_tool_timing({'position_scale': 1.0}, load_parameters(selected['parameters_config']))
+                records.append((recipe, selected, args, base['max_linear_m_s'], tool['position_scale']))
                 self.assertIn(profile, runtime_sources)
                 self.assertIn(deploy.ROBOT_CONFIG/'control/runtime_parameters.json', runtime_sources)
 
@@ -402,13 +408,46 @@ class DeploymentEntryTests(unittest.TestCase):
                 deploy.start_vr(Path('/paired'), workspace, name, machine, '--check')
                 self.assertFalse(records[-1][0].exists())
                 machine['arguments']['vr_min_ground_clearance_m'] = -0.02
+                machine['arguments']['trajectory_max_velocity'] = 0.8
+                machine['base_overrides']['max_linear_m_s'] = 0.35
+                machine['tool_overrides']['position_scale'] = 0.7
                 profile.write_text(json.dumps(machine))
                 name, machine = deploy.machine_config(workspace)
                 deploy.start_vr(Path('/paired'), workspace, name, machine, '--run-id', 'fixture')
-            self.assertEqual([args['vr_min_ground_clearance_m'] for _, args, _ in records], [0, -0.02])
+            self.assertEqual([record[1]['vr_min_ground_clearance_m'] for record in records], [0, -0.02])
+            self.assertEqual([record[1]['trajectory_max_velocity'] for record in records], [1.0, 0.8])
+            self.assertEqual([record[3:] for record in records], [(0.5, 1.0), (0.35, 0.7)])
             self.assertEqual(records[-1][0], workspace/'runs/vr/fixture/site.json')
             self.assertEqual(json.loads(site.read_text())['arguments']['vr_min_ground_clearance_m'], .1)
             self.assertIn(str(profile), records[-1][2])
+
+    def test_replay_and_servo_take_their_own_machine_limits(self):
+        import yaml
+        from snowbot_hardware.parameters import load_parameters
+        from tools.deployment import deploy
+
+        _, machine = deploy.machine_config(deploy.ROOT, 'orin')
+        machine['replay_overrides'].update(
+            trajectory_max_velocity=0.8, trajectory_max_acceleration=2, trajectory_max_jerk=120)
+        machine['servo_overrides'].update(
+            trajectory_max_velocity=1, trajectory_max_acceleration=3, trajectory_max_jerk=150)
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)/'runtime_parameters.json'
+            source = deploy.ROBOT_CONFIG/'control/runtime_parameters.json'
+            limits = deploy.machine_overrides(machine, 'replay_overrides', deploy.TRAJECTORY_LIMITS)
+            selected = deploy.write_runtime_overrides(source, output, 'replay', limits)
+            settings = load_parameters(selected)['replay']
+            files = dict(profile=Path('profile.json'), parameters_config=selected, gripper_config=Path('grippers.json'))
+            argv = deploy.executor_command(files, settings, Path(tmp), 'impedance', 'bindu_snowbot')
+        self.assertTrue({'trajectory_max_velocity:=0.8', 'trajectory_max_acceleration:=2.0',
+                         'trajectory_max_jerk:=120.0'} <= set(argv))
+        servo = yaml.safe_load(deploy.servo_parameters(machine))['/servo_node']['ros__parameters']
+        self.assertEqual([servo[key] for key in deploy.TRAJECTORY_LIMITS], [1.0, 3.0, 150.0])
+        self.assertTrue(all(type(servo[key]) is float for key in deploy.TRAJECTORY_LIMITS))
+        self.assertEqual(deploy.machine_site(machine)['arguments']['trajectory_max_velocity'], 1.0)
+        machine['servo_overrides']['trajectory_max_acceleration'] = 0
+        with self.assertRaisesRegex(ValueError, 'servo_overrides.trajectory_max_acceleration'):
+            deploy.servo_parameters(machine)
 
     def test_managed_preflight_accepts_runtime_changes_and_rejects_model_changes(self):
         from types import SimpleNamespace

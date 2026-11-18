@@ -2,10 +2,32 @@
   "ros_domain_id": 88,
   "ethercat_interface": "enP5p3s0",
   "position_control_fifo": true,
+  "base_overrides": {
+    "max_linear_m_s": 0.5,
+    "max_angular_rad_s": 0.5,
+    "linear_acceleration_m_s2": 0.2,
+    "angular_acceleration_rad_s2": 1.0
+  },
+  "tool_overrides": {
+    "position_scale": 1.0
+  },
+  "replay_overrides": {
+    "trajectory_max_velocity": 1.25,
+    "trajectory_max_acceleration": 4.5,
+    "trajectory_max_jerk": 259.2
+  },
+  "servo_overrides": {
+    "trajectory_max_velocity": 1.25,
+    "trajectory_max_acceleration": 4.5,
+    "trajectory_max_jerk": 259.2
+  },
   "arguments": {
     "base_config": "package://snowbot_bringup/config/robots/snowbot/devices/snowbot_base_orin.json",
     "execution_mode": "impedance",
     "vr_min_ground_clearance_m": 0.0,
+    "trajectory_max_velocity": 1.0,
+    "trajectory_max_acceleration": 4.5,
+    "trajectory_max_jerk": 259.2,
     "host": "127.0.0.1",
     "port": 8014,
     "cert_file": "~/.local/share/snowbot-vr/tls/server.crt",

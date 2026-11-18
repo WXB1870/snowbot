@@ -684,6 +684,7 @@ from snowbot_bringup.simulation import scene,physics,kinematic_scene
             recipe.write_text(json.dumps(selected))
             source = root/'orin.json'
             args = entry.parse_args(['--config', str(recipe), '--ground-clearance-source', str(source),
+                                     '--machine-config-source', str(source),
                                      '--output', str(output), '--duration', '.001', '--no-diagnostics'])
             with patch('snowbot_bringup.visualization.snowbot_diagnostics.access_host', return_value='127.0.0.1'), \
                     patch.object(entry.subprocess, 'Popen', return_value=S(poll=lambda: None)), \
@@ -693,6 +694,7 @@ from snowbot_bringup.simulation import scene,physics,kinematic_scene
                     entry.run(args)
             record = json.loads((output/'session.json').read_text())
             self.assertEqual(record['vr_ground_limit'], dict(min_clearance_m=0.0, path=str(source)))
+            self.assertEqual(record['machine_config'], str(source))
             self.assertEqual(record['configuration']['sources']['deployment']['path'], str(recipe))
 
     def test_partial_start_failure_drains_and_closes_the_shared_process_log_writer(self):

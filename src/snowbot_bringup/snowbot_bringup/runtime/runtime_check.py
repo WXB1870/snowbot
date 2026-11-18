@@ -109,9 +109,10 @@ def check_runtime(args, robot):
         ('bindu_interfaces.action', ('SelectTeleopMode', 'TeleopSession')),
         ('bindu_interfaces.srv', ('GripperControl',)),
     ]
+    base = None
     if args.get('base_config'):
         from bindu_teleoperation.base import validate_base_config
-        validate_base_config(json.loads(Path(args['base_config']).read_text()))
+        base = validate_base_config(json.loads(Path(args['base_config']).read_text()))
         modules += [('geometry_msgs.msg', ('Twist',)), ('nav_msgs.msg', ('Odometry',))]
     if args['runtime_mode'] == 'real':
         modules.append(('snowbot_ctl_msgs.msg', ('PositionObservation', 'PositionSessionMeta',
@@ -145,6 +146,14 @@ def check_runtime(args, robot):
     solver = BimanualQP(tool, robot.profile)
     solver.close()
     report = dict(software_dependencies='passed', robot_interface='not_checked')
+    if base is not None:
+        report['base_config'] = dict(path=args['base_config'], values=base)
+    if 'position_scale' in tool:
+        report['position_scale'] = tool['position_scale']
+    limits = {key:float(args[key]) for key in
+              ('trajectory_max_velocity', 'trajectory_max_acceleration', 'trajectory_max_jerk') if key in args}
+    if limits:
+        report['trajectory_limits'] = limits
     if args['runtime_mode'] == 'real':
         report['vendor_messages'] = dict(protocol='session_v3', typesupport='loaded')
     return report
