@@ -177,6 +177,38 @@ class RuntimeParameterTests(unittest.TestCase):
         for name in ('snowbot_real_teleop.json','teleop_pico_snowbot_sim.json'):
             load_deployment(example/name,package_share('bindu_runtime'))
 
+    def test_orin_forward_limit_preserves_reverse_ramp_and_timeout(self):
+        from bindu_contracts.teleoperation import VRFrame
+        from bindu_teleoperation.base import BaseTeleop, ZERO, validate_base_config
+        from tools.deployment import deploy
+
+        _, machine = deploy.machine_config(deploy.ROOT, 'orin')
+        recipe = deploy.machine_site(machine, source_configs=True)
+        config = json.loads(Path(recipe['arguments']['base_config']).read_text())
+        legacy = {key: value for key, value in config.items() if key != 'max_forward_m_s'}
+        for selected, stick, expected in ((config, 1., .5), (config, -1., -.1), (legacy, 1., .1)):
+            with self.subTest(stick=stick, expected=expected):
+                base = BaseTeleop(selected)
+                step = .02
+                for sequence in range(1, 141):
+                    now = sequence*step
+                    axis = stick if sequence > 2 else 0.
+                    frames = [VRFrame('headset', sequence, now, side, (),
+                                      mapping='pico_snowbot_v1', stick=axes)
+                              for side, axes in (('left', (0., axis)), ('right', ZERO))]
+                    base.ingest(*frames, now, now)
+                    result = base.tick(now, now, allowed=True)
+                    if sequence == 3:
+                        self.assertAlmostEqual(abs(result[0]), .2*step)
+                self.assertEqual(result, (expected, 0.))
+                for sequence in range(141, 192):
+                    now = sequence*step
+                    result = base.tick(now, now, allowed=True)
+                self.assertEqual(result, ZERO)
+                self.assertEqual(base.reason, 'BASE_INPUT_TIMEOUT')
+        with self.assertRaisesRegex(ValueError, 'BASE_CONFIG:max_forward_m_s'):
+            validate_base_config(dict(config, max_forward_m_s=1.01))
+
     def test_shared_mode_configs_preserve_device_values_and_operation_policy(self):
         from bindu_contracts.resources import package_share
         from bindu_contracts.profile import Profile
