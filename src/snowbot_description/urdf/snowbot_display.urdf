@@ -5,6 +5,7 @@
      Purpose: Stationary-base display; four wheels fixed, visual/collision meshes retained.
      Mesh variants share ../meshes/snowbot/; see ../SNOWBOT_ASSETS_NOTICE. -->
 <robot name="snowbot">
+  <!-- URDF Studio (OpenLegged/URDF-Studio 158c1817) outer collision fits. Mesh scales are box dimensions or cylinder inradius, inradius, length (metres). -->
   <link name="car_base_link">
     <inertial>
       <origin xyz="-0.05564230 0.00019124 0.22408593" rpy="0 0 0" />
@@ -43,9 +44,9 @@
       </material>
     </visual>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="0 0 0.0825" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://snowbot_description/meshes/snowbot/car_wheel_fr_link.STL" />
+        <mesh filename="package://snowbot_description/meshes/collision/unit_cylinder_48.stl" scale="0.200002 0.200002 0.165002" />
       </geometry>
     </collision>
   </link>
@@ -70,9 +71,9 @@
       </material>
     </visual>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="0 0 -0.0825" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://snowbot_description/meshes/snowbot/car_wheel_fl_link.STL" />
+        <mesh filename="package://snowbot_description/meshes/collision/unit_cylinder_48.stl" scale="0.200002 0.200002 0.165002" />
       </geometry>
     </collision>
   </link>
@@ -97,9 +98,9 @@
       </material>
     </visual>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="0 0 0.0825" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://snowbot_description/meshes/snowbot/car_wheel_br_link.STL" />
+        <mesh filename="package://snowbot_description/meshes/collision/unit_cylinder_48.stl" scale="0.200002 0.200002 0.165002" />
       </geometry>
     </collision>
   </link>
@@ -124,9 +125,9 @@
       </material>
     </visual>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="0 0 -0.0825" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://snowbot_description/meshes/snowbot/car_wheel_bl_link.STL" />
+        <mesh filename="package://snowbot_description/meshes/collision/unit_cylinder_48.stl" scale="0.200002 0.200002 0.165002" />
       </geometry>
     </collision>
   </link>
@@ -151,9 +152,9 @@
       </material>
     </visual>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="0 0 -0.0196" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://snowbot_description/meshes/snowbot/car_lidar_link.STL" />
+        <mesh filename="package://snowbot_description/meshes/collision/unit_cylinder_48.stl" scale="0.050002 0.050002 0.119202" />
       </geometry>
     </collision>
   </link>
@@ -179,9 +180,9 @@
       </material>
     </visual>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="-0.00076239 -0.00021529 -0.0232" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://snowbot_description/meshes/snowbot/car_camera_link.STL" />
+        <mesh filename="package://snowbot_description/meshes/collision/unit_box.stl" scale="0.163554 0.031821 0.047402" />
       </geometry>
     </collision>
   </link>
@@ -207,9 +208,9 @@
       </material>
     </visual>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="-0.018055 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://snowbot_description/meshes/snowbot/car_radar_link.STL" />
+        <mesh filename="package://snowbot_description/meshes/collision/unit_box.stl" scale="0.036112 0.132363 0.117363" />
       </geometry>
     </collision>
   </link>
@@ -235,9 +236,9 @@
       </material>
     </visual>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="-0.00000001 0 0.07549998" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://snowbot_description/meshes/snowbot/body_base_link.STL" />
+        <mesh filename="package://snowbot_description/meshes/collision/unit_cylinder_48.stl" scale="0.135002 0.135002 0.157002" />
       </geometry>
     </collision>
   </link>
@@ -263,9 +264,9 @@
       </material>
     </visual>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="0.02249821 -0.00000001 0.14023188" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://snowbot_description/meshes/snowbot/body_link_1.STL" />
+        <mesh filename="package://snowbot_description/meshes/collision/unit_box.stl" scale="0.315001 0.270001 0.299465" />
       </geometry>
     </collision>
   </link>
@@ -321,9 +322,9 @@
       </material>
     </visual>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="-0.00358839 0 -0.0066497" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://snowbot_description/meshes/snowbot/body_lidar_link.STL" />
+        <mesh filename="package://snowbot_description/meshes/collision/unit_cylinder_48.stl" scale="0.034256 0.034256 0.062994" />
       </geometry>
     </collision>
   </link>
@@ -407,9 +408,9 @@
       </material>
     </visual>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="0 0 -0.0232" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://snowbot_description/meshes/snowbot/head_camera_link.STL" />
+        <mesh filename="package://snowbot_description/meshes/collision/unit_box.stl" scale="0.093431 0.03182 0.047402" />
       </geometry>
     </collision>
   </link>
@@ -435,9 +436,9 @@
       </material>
     </visual>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="-0.016 0.02249576 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://snowbot_description/meshes/snowbot/arm_r_link_1.STL" />
+        <mesh filename="package://snowbot_description/meshes/collision/unit_box.stl" scale="0.164001 0.155002 0.132002" />
       </geometry>
     </collision>
   </link>
@@ -464,9 +465,9 @@
       </material>
     </visual>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="-0.0015 -0.00000454 -0.01324547" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://snowbot_description/meshes/snowbot/arm_r_link_2.STL" />
+        <mesh filename="package://snowbot_description/meshes/collision/unit_box.stl" scale="0.127002 0.110002 0.136502" />
       </geometry>
     </collision>
   </link>
@@ -551,9 +552,9 @@
       </material>
     </visual>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="-0.0145 -0.0175 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://snowbot_description/meshes/snowbot/arm_r_link_5.STL" />
+        <mesh filename="package://snowbot_description/meshes/collision/unit_box.stl" scale="0.117002 0.123002 0.088002" />
       </geometry>
     </collision>
   </link>
@@ -580,9 +581,9 @@
       </material>
     </visual>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="0.045 0.003 -0.003" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://snowbot_description/meshes/snowbot/arm_r_link_6.STL" />
+        <mesh filename="package://snowbot_description/meshes/collision/unit_box.stl" scale="0.178002 0.106002 0.106002" />
       </geometry>
     </collision>
   </link>
@@ -673,9 +674,9 @@
       </material>
     </visual>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="-0.016 -0.0225 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://snowbot_description/meshes/snowbot/arm_l_link_1.STL" />
+        <mesh filename="package://snowbot_description/meshes/collision/unit_box.stl" scale="0.164001 0.155002 0.132002" />
       </geometry>
     </collision>
   </link>
@@ -702,9 +703,9 @@
       </material>
     </visual>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="-0.0015 -0.00000273 -0.01324637" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://snowbot_description/meshes/snowbot/arm_l_link_2.STL" />
+        <mesh filename="package://snowbot_description/meshes/collision/unit_box.stl" scale="0.127002 0.110002 0.136502" />
       </geometry>
     </collision>
   </link>
@@ -789,9 +790,9 @@
       </material>
     </visual>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="-0.0145 0.0175 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://snowbot_description/meshes/snowbot/arm_l_link_5.STL" />
+        <mesh filename="package://snowbot_description/meshes/collision/unit_box.stl" scale="0.117002 0.123002 0.088002" />
       </geometry>
     </collision>
   </link>
@@ -818,9 +819,9 @@
       </material>
     </visual>
     <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
+      <origin xyz="0.045 -0.003 -0.003" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://snowbot_description/meshes/snowbot/arm_l_link_6.STL" />
+        <mesh filename="package://snowbot_description/meshes/collision/unit_box.stl" scale="0.178002 0.106002 0.106002" />
       </geometry>
     </collision>
   </link>
