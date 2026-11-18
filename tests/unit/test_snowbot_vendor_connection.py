@@ -99,7 +99,7 @@ class PositionReleaseTests(unittest.TestCase):
 
     def test_rigid_model_is_explicit_hashed_and_incompatible_modes_rejected(self):
         urdf=ROOT/'src/snowbot_description/urdf/snowbot_control.urdf'
-        tool=ROOT/'src/snowbot_bringup/config/robots/snowbot/bimanual_snowbot_real.json'
+        tool=ROOT/'src/snowbot_bringup/config/robots/snowbot/model/bimanual_snowbot_real.json'
         output=vendor.prepare(self.baseline,self.work/'rigid',prediction_urdf=urdf,prediction_tool=tool)
         manifest=json.loads((output/'position_release.json').read_text())
         self.assertTrue(manifest['rigid_prediction']['enabled'])
@@ -329,7 +329,7 @@ int main(){for(bool left:{false,true}){
 
 
 class DeploymentEntryTests(unittest.TestCase):
-    def test_ground_clearance_stays_with_the_site_on_rebuild(self):
+    def test_machine_recipe_replaces_generated_clearance_on_rebuild(self):
         from tools.deployment import deploy
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)
@@ -346,7 +346,7 @@ class DeploymentEntryTests(unittest.TestCase):
             site['arguments'][key] = 0
             site_path.write_text(json.dumps(site))
             deploy.configure_machine(workspace, 'orin', machine)
-            self.assertEqual(json.loads(site_path.read_text())['arguments'][key], 0)
+            self.assertEqual(json.loads(site_path.read_text())['arguments'][key], .1)
             machine['arguments'][key] = .05
             deploy.configure_machine(workspace, 'orin', machine)
             self.assertEqual(json.loads(site_path.read_text())['arguments'][key], .05)
@@ -370,8 +370,86 @@ class DeploymentEntryTests(unittest.TestCase):
             self.assertEqual(args['trajectory_max_velocity'],1.0)
             self.assertEqual(args['key_file'],str(Path.home()/'.local/share/snowbot-vr/tls/server.key'))
             parameters=(workspace/'vendor-position.yaml').read_text()
-            common=(deploy.ASSETS/'target_stream.yaml').read_text().rstrip()+'\n'
-            self.assertEqual(parameters,common+'    ethercat_interface: "enP5p5s0"\n    position_control_fifo: true\n')
+            common=deploy.SERVO_DEFAULTS.read_text().rstrip()+'\n'
+            self.assertEqual(parameters,common+'    ethercat_interface: "enP5p3s0"\n    position_control_fifo: true\n')
+            self.assertEqual(args['vr_min_ground_clearance_m'], 0.0)
+
+    def test_managed_vr_uses_source_value_for_preflight_and_next_launch(self):
+        from unittest.mock import patch
+        from tools.deployment import deploy
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp).resolve()
+            upper = workspace/'upper'
+            upper.mkdir()
+            site = upper/'site.json'
+            site.write_text('{"arguments": {"vr_min_ground_clearance_m": 0.1}}')
+            defaults = deploy.MACHINES.parent/'snowbot_vr_real.json'
+            machines = workspace/'config/deployments/machines'
+            machines.mkdir(parents=True)
+            (machines.parent/defaults.name).write_bytes(defaults.read_bytes())
+            profile = machines/'orin.json'
+            profile.write_bytes((deploy.MACHINES/'orin.json').read_bytes())
+            (upper/'deployment.json').write_text('{"machine_profile": "orin"}')
+            records = []
+
+            def launch(bindu, selected_workspace, recipe, runtime_sources, args, **kwargs):
+                records.append((recipe, json.loads(recipe.read_text())['arguments'], args))
+                self.assertIn(profile, runtime_sources)
+                self.assertIn(deploy.ROBOT_CONFIG/'control/runtime_parameters.json', runtime_sources)
+
+            with patch.object(deploy, 'MACHINES', machines), patch.object(deploy, 'run_managed_vr', side_effect=launch):
+                name, machine = deploy.machine_config(workspace)
+                deploy.start_vr(Path('/paired'), workspace, name, machine, '--check')
+                self.assertFalse(records[-1][0].exists())
+                machine['arguments']['vr_min_ground_clearance_m'] = -0.02
+                profile.write_text(json.dumps(machine))
+                name, machine = deploy.machine_config(workspace)
+                deploy.start_vr(Path('/paired'), workspace, name, machine, '--run-id', 'fixture')
+            self.assertEqual([args['vr_min_ground_clearance_m'] for _, args, _ in records], [0, -0.02])
+            self.assertEqual(records[-1][0], workspace/'runs/vr/fixture/site.json')
+            self.assertEqual(json.loads(site.read_text())['arguments']['vr_min_ground_clearance_m'], .1)
+            self.assertIn(str(profile), records[-1][2])
+
+    def test_managed_preflight_accepts_runtime_changes_and_rejects_model_changes(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from tools.deployment import deploy
+        with tempfile.TemporaryDirectory() as tmp:
+            upper = Path(tmp)
+            (upper/'install').mkdir()
+            (upper/'install/local_setup.bash').touch()
+            selected = upper/'runtime-site.json'
+            selected.write_text(json.dumps(deploy.machine_site({'arguments': {}})))
+            timing = 'snowbot/'+(deploy.ROBOT_CONFIG/'control/runtime_parameters.json').relative_to(deploy.ROOT).as_posix()
+            model = 'snowbot/'+(deploy.ROBOT_CONFIG/'model/bimanual_snowbot_real.json').relative_to(deploy.ROOT).as_posix()
+            x86_real = SimpleNamespace(
+                ROOT=Path('/paired'), read_profile=Mock(return_value=dict(ready=True, application_source=str(deploy.ROOT))),
+                require_current_build=Mock(return_value={'source_files': {timing: 'old', model: 'old'}}),
+                source_files=Mock(return_value={timing: 'new', model: 'old'}), in_environment=Mock())
+            with patch.dict('sys.modules', {'tools.deployment.x86_real': x86_real}):
+                deploy.launch_managed_vr(str(upper), str(selected), 'false', json.dumps([timing]), '--check')
+                self.assertEqual(x86_real.in_environment.call_args.args[1][-2:], ['--config', selected])
+                x86_real.source_files.return_value[model] = 'new'
+                with self.assertRaisesRegex(ValueError, 'model/bimanual_snowbot_real.json'):
+                    deploy.launch_managed_vr(str(upper), str(selected), 'false', json.dumps([timing]), '--check')
+                self.assertEqual(x86_real.in_environment.call_count, 1)
+
+    def test_unmanaged_site_relocation_preserves_other_overrides(self):
+        from tools.deployment import deploy
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            upper = workspace/'upper'
+            upper.mkdir()
+            source = upper/'site.json'
+            arguments = dict(robot_config=deploy.PACKAGE_CONFIG+'robots/snowbot/robot_snowbot_real.json',
+                             parameters_config='@runtime/config/robots/snowbot/runtime_parameters.json',
+                             gripper_config='/site/custom-grippers.json', vr_min_ground_clearance_m=0.0)
+            source.write_text(json.dumps({'arguments': arguments}))
+            deploy.migrate_legacy_site_paths(workspace)
+            after = json.loads(source.read_text())['arguments']
+            self.assertEqual(after, dict(arguments,
+                robot_config=deploy.PACKAGE_CONFIG+'robots/snowbot/model/robot_snowbot_real.json',
+                parameters_config='@runtime/config/robots/snowbot/control/runtime_parameters.json'))
 
     def test_unselected_machine_preserves_site_and_runtime_domain_overrides(self):
         import contextlib,io
@@ -453,7 +531,7 @@ class DeploymentEntryTests(unittest.TestCase):
         method = next(n for n in cls.body if getattr(n, 'name', '') == '_send_packet')
         limits = next(n for n in method.body if isinstance(n, ast.For) and 'max_velocity' in ast.unparse(n.iter))
         code = compile(ast.Module(body=[limits], type_ignores=[]), str(path), 'exec')
-        profile = Profile.load(package_share('snowbot_bringup')/'config/robots/snowbot/snowbot_real_position.json')
+        profile = Profile.load(package_share('snowbot_bringup')/'config/robots/snowbot/model/snowbot_real_position.json')
         parameters = load_parameters()
         self.assertEqual(parameters['execution']['startup_home_waist_max_velocity_rad_s'], .05)
         device = S(io=S(profile=profile), runtime_parameters=parameters,
@@ -778,16 +856,27 @@ class DeploymentEntryTests(unittest.TestCase):
         self.assertIn('5.200000',selected);self.assertEqual(coverage['events'],2)
 
     def test_replay_sequence_and_executor_use_same_observed_mode(self):
-        from tools.deployment.deploy import executor_command,replay_commands
-        cfg,runs=Path('/config'),Path('/runs')
+        from snowbot_hardware.parameters import load_parameters
+        from tools.deployment.deploy import ROBOT_CONFIG, executor_command, operator_config, replay_commands
+        cfg,runs=ROBOT_CONFIG,Path('/runs')
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace=Path(tmp)
+            (workspace/'upper').mkdir()
+            (workspace/'upper/site.json').write_text('{"arguments": {}}')
+            _,files=operator_config(workspace,cfg,None)
+        settings=load_parameters(files['parameters_config'])['replay']
         for mode in ('position','impedance'):
-            self.assertIn('execution_mode:='+mode,executor_command(cfg,runs,mode,'bindu_snowbot'))
-            commands=replay_commands('replay',cfg,runs,mode,'run')
+            executor=executor_command(files,settings,runs,mode,'bindu_snowbot')
+            self.assertIn('execution_mode:='+mode,executor)
+            self.assertIn('trajectory_max_velocity:=1.25',executor)
+            commands=replay_commands('replay',cfg,runs,mode,'run',files=files,namespace='bindu_snowbot')
             self.assertEqual(len(commands),2)
             self.assertEqual(commands[0][commands[0].index('--action')+1],'Prepare')
             self.assertIn('--interactive',commands[1])
             for command in commands:
                 self.assertEqual(command[command.index('--execution-mode')+1],mode)
+                self.assertEqual(command[command.index('--parameters-config')+1],
+                                 str(files['parameters_config']))
             menu=replay_commands('menu',cfg,runs,mode,'run')
             self.assertEqual(len(menu),1)
             self.assertNotIn('Prepare',menu[0])

@@ -5,9 +5,11 @@ set -e
 usage() {
     printf '%s\n' 'Usage: bash tools/run_robot.sh base [--no-impedance]' \
         '       bash tools/run_robot.sh vr|replay|menu|prepare [--home]' \
+        '       bash tools/run_robot.sh check' \
         '       bash tools/run_robot.sh open-grippers' \
         '  base     Start servo, middle and topic upper; impedance is on by default.' \
         '  vr       Start VR, executor, browser and recording.' \
+        '  check    Validate the selected VR configuration without starting nodes.' \
         '  replay   Start executor, Prepare, then the numbered menu (default).' \
         '  menu     Start executor and menu for an already mounted tool.' \
         '  prepare  Prepare only.' \
@@ -23,7 +25,7 @@ case "$mode" in
         if (( $# > 1 )) || [[ $# == 1 && "$1" != --no-impedance ]]; then usage >&2; exit 2; fi ;;
     vr|replay|menu|prepare|executor)
         if (( $# > 1 )) || [[ $# == 1 && "$1" != --home ]]; then usage >&2; exit 2; fi ;;
-    open-grippers)
+    check|open-grippers)
         if (( $# )); then usage >&2; exit 2; fi ;;
     *) usage >&2; exit 2 ;;
 esac
@@ -33,8 +35,8 @@ root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}"
 export FASTDDS_BUILTIN_TRANSPORTS="${FASTDDS_BUILTIN_TRANSPORTS:-UDPv4}"
 source "$root/artifacts/robot/upper/env.sh"
-if [[ "$mode" == open-grippers ]]; then
-    exec python3 -u "$root/tools/deployment/deploy.py" open-grippers
+if [[ "$mode" == check || "$mode" == open-grippers ]]; then
+    exec python3 -u "$root/tools/deployment/deploy.py" "$mode"
 fi
 if [[ "$mode" == base ]]; then
     sudo -v

@@ -79,7 +79,7 @@ class RuntimeParameterTests(unittest.TestCase):
         from bindu_contracts.teleoperation import load_tool_config
         from bindu_contracts.resources import package_share
         base=package_share('snowbot_bringup')/'config/robots/snowbot'
-        for name in ('bimanual_snowbot_real.json',):
+        for name in ('model/bimanual_snowbot_real.json',):
             original=load_tool_config(base/name)
             self.assertEqual(original['vr_ground_limit']['max_penetration_m'], -.1)
             self.assertNotIn('max_penetration_m',json.loads((base/name).read_text())['vr_ground_limit'])
@@ -160,7 +160,7 @@ class RuntimeParameterTests(unittest.TestCase):
         from bindu_runtime.robot_setup import RobotSetup
         from bindu_runtime.teleop_deployment import load_deployment
         share=package_share('snowbot_bringup');config=share/'config'
-        remote = config/'robots/snowbot/runtime_parameters_remote_vr.json'
+        remote = config/'robots/snowbot/control/runtime_parameters_remote_vr.json'
         self.assertEqual(json.loads(remote.read_text()), {'schema_version':1, 'vr_connection':'remote'})
         self.assertEqual({p.name for p in (config/'deployments').glob('*.json')},
                          {'snowbot_vr_real.json','snowbot_vr_sim.json'})
@@ -182,11 +182,11 @@ class RuntimeParameterTests(unittest.TestCase):
         from bindu_contracts.profile import Profile
         from snowbot_hardware.gripper import validate_config
         base=package_share('snowbot_bringup')/'config/robots/snowbot'
-        profile=Profile.load(base/'snowbot_real_position.json')
+        profile=Profile.load(base/'model/snowbot_real_position.json')
         for mode,closed,speed,policy,calibrated,duration in (
                 ('real',.26,.5,'operator',False,30.),('simulation',0.,.2,'calibrated',True,30.)):
-            operations=load_mode_config(base/'teleop.json',mode)
-            grippers=validate_config(load_mode_config(base/'grippers.json',mode),profile)
+            operations=load_mode_config(base/'control/teleop.json',mode)
+            grippers=validate_config(load_mode_config(base/'devices/grippers.json',mode),profile)
             self.assertEqual(operations['tool_grasp_confirmation'],policy)
             self.assertEqual(operations['prepare_duration'],duration)
             self.assertIs(grippers['calibrated'],calibrated)
@@ -195,11 +195,11 @@ class RuntimeParameterTests(unittest.TestCase):
             self.assertEqual(grippers['grippers']['left']['kp'],100.)
             self.assertNotIn('modes',operations)
             self.assertNotIn('modes',grippers)
-        real=load_mode_config(base/'grippers.json','real')
-        sim=load_mode_config(base/'grippers.json','simulation')
+        real=load_mode_config(base/'devices/grippers.json','real')
+        sim=load_mode_config(base/'devices/grippers.json','simulation')
         self.assertNotEqual(mode_config_digest(real,'real'),mode_config_digest(sim,'simulation'))
         real['grippers']['left']['kp']=1.
-        self.assertEqual(load_mode_config(base/'grippers.json','real')['grippers']['left']['kp'],100.)
+        self.assertEqual(load_mode_config(base/'devices/grippers.json','real')['grippers']['left']['kp'],100.)
 
     def test_mode_selection_rejects_missing_wrong_or_malformed_scope(self):
         for config,mode in (({},'auto'),({'simulation_only':True},'real'),
@@ -219,7 +219,7 @@ class RuntimeParameterTests(unittest.TestCase):
         from bindu_contracts.profile import Profile
         from snowbot_hardware.gripper import validate_config
         base=package_share('snowbot_bringup')/'config/robots/snowbot'
-        profile=Profile.load(base/'snowbot_real_position.json')
+        profile=Profile.load(base/'model/snowbot_real_position.json')
         sources=[('snowbot_teleop','position.py','PositionOperations'),
                  ('snowbot_hardware','gripper_node.py','SnowbotGrippers'),
                  ('snowbot_hardware','position_sim.py','SimulatedGrippers')]
@@ -237,7 +237,7 @@ class RuntimeParameterTests(unittest.TestCase):
             node=S(runtime_mode=mode,profile=profile);values=[]
             for code in (codes[0],codes[index]):
                 owner=S()
-                exec(code,dict(self=owner,node=node,path=base/'grippers.json',
+                exec(code,dict(self=owner,node=node,path=base/'devices/grippers.json',
                      validate_config=validate_config,load_mode_config=load_mode_config,
                      mode_config_digest=mode_config_digest))
                 values.append(owner.config_hash)

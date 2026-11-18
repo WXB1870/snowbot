@@ -10,12 +10,18 @@ import signal
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
 ASSETS = ROOT/'tools/deployment/snowbot_vendor/position_session'
-MACHINES = ROOT/'src/snowbot_bringup/config/deployments/machines'
+CONFIG = ROOT/'src/snowbot_bringup/config'
+ROBOT_CONFIG = CONFIG/'robots/snowbot'
+MACHINES = CONFIG/'deployments/machines'
+SERVO_DEFAULTS = ROBOT_CONFIG/'devices/target_stream.yaml'
+RUNTIME_CONFIG_KEYS = ('parameters_config', 'pico_config', 'gripper_config', 'base_config')
+PACKAGE_CONFIG = 'package://snowbot_bringup/config/'
 TARGETS = ('snowbot_servo_control', 'snowbot_dual_arm_control', 'robot_control')
 
 
@@ -45,34 +51,73 @@ def machine_config(workspace, name=None):
         profile = workspace/'upper/deployment.json'
         if profile.exists():
             name = json.loads(profile.read_text()).get('machine_profile')
-    return name, json.loads((MACHINES/(name+'.json')).read_text()) if name else {}
+    if not name:
+        return None, {}
+    path = MACHINES/(name+'.json')
+    try:
+        return name, json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'{path}: {exc}') from exc
 
 
-def configure_machine(workspace, name, config):
-    if name is None:
-        return  # Existing deployments without a machine profile keep their site settings.
-    profile = workspace/'upper/deployment.json'
-    data = json.loads(profile.read_text())
-    data['machine_profile'] = name
-    profile.write_text(json.dumps(data, indent=2)+'\n')
+def machine_site(config, *, source_configs=False):
     site = json.loads((MACHINES.parent/'snowbot_vr_real.json').read_text())
     arguments = site['arguments']
-    site_path = workspace/'upper/site.json'
-    clearance_key = 'vr_min_ground_clearance_m'
-    if site_path.is_file():
-        previous = json.loads(site_path.read_text())['arguments']
-        if clearance_key in previous:
-            arguments[clearance_key] = previous[clearance_key]
     arguments.update(config['arguments'])
     for key in ('cert_file', 'key_file'):
         if arguments[key]:
             arguments[key] = str(Path(arguments[key]).expanduser())
-    site_path.write_text(json.dumps(site, indent=2)+'\n')
-    parameters = (ASSETS/'target_stream.yaml').read_text().rstrip()+'\n'
+    if source_configs:
+        for key in RUNTIME_CONFIG_KEYS:
+            value = arguments.get(key)
+            if isinstance(value, str) and value.startswith(PACKAGE_CONFIG):
+                relative = Path(value.removeprefix(PACKAGE_CONFIG))
+                if relative.parts and not relative.is_absolute() and '..' not in relative.parts:
+                    arguments[key] = str(CONFIG/relative)
+    return site
+
+
+def servo_parameters(config):
+    parameters = SERVO_DEFAULTS.read_text().rstrip()+'\n'
     parameters += '    ethercat_interface: '+json.dumps(config['ethercat_interface'])+'\n'
     if config.get('position_control_fifo'):
         parameters += '    position_control_fifo: true\n'
-    (workspace/'vendor-position.yaml').write_text(parameters)
+    return parameters
+
+
+def configure_machine(workspace, name, config):
+    if name is None:
+        return  # Unmanaged deployments have their own site and servo files.
+    profile = workspace/'upper/deployment.json'
+    data = json.loads(profile.read_text())
+    data['machine_profile'] = name
+    profile.write_text(json.dumps(data, indent=2)+'\n')
+    (workspace/'upper/site.json').write_text(json.dumps(machine_site(config), indent=2)+'\n')
+    (workspace/'vendor-position.yaml').write_text(servo_parameters(config))
+
+
+def migrate_legacy_site_paths(workspace):
+    """Update relocated package references in existing unmanaged recipes."""
+    path = workspace/'upper/site.json'
+    site = json.loads(path.read_text())
+    arguments = site['arguments']
+    previous = arguments.copy()
+    for key, value in previous.items():
+        if not isinstance(value, str):
+            continue
+        for prefix in (PACKAGE_CONFIG, '@runtime/config/'):
+            old = prefix+'robots/snowbot/'
+            if not value.startswith(old):
+                continue
+            name = value.removeprefix(old)
+            if '/' not in name and not (ROBOT_CONFIG/name).is_file():
+                relocated = [folder/name for folder in (ROBOT_CONFIG/'control', ROBOT_CONFIG/'devices',
+                            ROBOT_CONFIG/'model', ROBOT_CONFIG/'simulation', CONFIG/'examples/snowbot')
+                             if (folder/name).is_file()]
+                if len(relocated) == 1:
+                    arguments[key] = prefix+relocated[0].relative_to(CONFIG).as_posix()
+    if arguments != previous:
+        path.write_text(json.dumps(site, indent=2)+'\n')
 
 
 def locked_bindu(destination, *, acquire=False):
@@ -128,11 +173,86 @@ def x86(bindu, workspace, command, *args, replace=False):
     subprocess.run(argv, cwd=bindu, env=env, check=True)
 
 
+def launch_managed_vr(workspace, site, replace, sources, *args):
+    """Run under the locked Bindu checkout using its existing installed environment."""
+    from tools.deployment import x86_real
+
+    upper, recipe = Path(workspace), Path(site)
+    profile = x86_real.read_profile(upper)
+    if not profile.get('ready') or profile.get('application_source') != str(ROOT):
+        raise ValueError('部署目录与选定的 Snowbot 源码不匹配，请先 prepare')
+    if not (upper/'install/local_setup.bash').is_file():
+        raise ValueError('请先执行 build')
+    build = x86_real.require_current_build(upper, check_sources=False)
+    if '--check' in args:
+        previous = build['source_files']
+        current = x86_real.source_files(ROOT)
+        editable = set(json.loads(sources))
+        changed = sorted(key for key in (previous.keys() | current.keys()) - editable
+                         if previous.get(key) != current.get(key))
+        if changed:
+            raise ValueError('程序或构建资源已变更，请重新 build：'+', '.join(changed[:8]))
+    selected = json.loads(recipe.read_text())['arguments']
+    if selected.get('runtime_mode') != 'real' or selected.get('device_backend') != 'snowbot_vendor':
+        raise ValueError('此部署入口需要 real/snowbot_vendor 配方')
+    x86_real.in_environment(upper, ['bash', x86_real.ROOT/'tools/run_vr.sh', *args, '--config', recipe],
+                            replace=json.loads(replace))
+
+
+def run_managed_vr(bindu, workspace, site, runtime_sources, args, *, replace=False):
+    start = 'import runpy,sys; runpy.run_path(sys.argv[1])["launch_managed_vr"](*sys.argv[2:])'
+    sources = ['snowbot/'+path.relative_to(ROOT).as_posix() for path in runtime_sources]
+    argv = [sys.executable, '-c', start, __file__, str(workspace/'upper'), str(site),
+            json.dumps(replace), json.dumps(sources), *args]
+    env = source_environment(bindu)
+    if replace:
+        os.chdir(bindu)
+        os.execvpe(sys.executable, argv, env)
+    subprocess.run(argv, cwd=bindu, env=env, check=True)
+
+
+def start_vr(bindu, workspace, machine_name, machine, *args, replace=False):
+    if machine_name is None:
+        if '--check' in args:
+            return x86(bindu, workspace, 'check', *(arg for arg in args if arg != '--check'))
+        return x86(bindu, workspace, 'start', *args, replace=replace)
+    if any(arg == '--physics' or arg == '--config' or arg.startswith('--config=') for arg in args):
+        raise ValueError('通过机器配方选择真机配置；此入口不接受 --config/--physics')
+    site = machine_site(machine, source_configs=True)
+    defaults = MACHINES.parent/'snowbot_vr_real.json'
+    machine_path = MACHINES/(machine_name+'.json')
+    clearance_source = machine_path if 'vr_min_ground_clearance_m' in machine['arguments'] else defaults
+    runtime_sources = [defaults, machine_path, SERVO_DEFAULTS,
+                       *sorted((ROBOT_CONFIG/'control').glob('*.json')),
+                       *sorted((ROBOT_CONFIG/'devices').glob('*.json'))]
+
+    options = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    options.add_argument('--output', type=Path)
+    options.add_argument('--run-id')
+    options.add_argument('--check', action='store_true')
+    options.add_argument('--declare-load')
+    parsed, _ = options.parse_known_args(args)
+    launch_args = [*args, '--ground-clearance-source', str(clearance_source)]
+    if parsed.check or parsed.declare_load:
+        with tempfile.TemporaryDirectory(prefix='vr-config-', dir=workspace/'upper') as tmp:
+            recipe = Path(tmp)/'site.json'
+            recipe.write_text(json.dumps(site, indent=2)+'\n')
+            return run_managed_vr(bindu, workspace, recipe, runtime_sources, launch_args)
+    run_id = parsed.run_id or 'vr_'+time.strftime('%Y%m%d-%H%M%S')+f'-{os.getpid()}'
+    if not re.fullmatch('[A-Za-z0-9_-]+', run_id):
+        raise ValueError('run-id 只允许字母、数字、下划线和短横线')
+    output = (parsed.output or workspace/'runs/vr'/run_id).resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    recipe = output/'site.json'
+    recipe.write_text(json.dumps(site, indent=2)+'\n')
+    return run_managed_vr(bindu, workspace, recipe, runtime_sources,
+                          [*launch_args, '--run-id', run_id, '--output', str(output)], replace=replace)
+
+
 def assemble(bindu, workspace, *, with_impedance=None):
     from tools.deployment import prepare_position_session as position
-    robot = ROOT/'src/snowbot_bringup/config/robots/snowbot'
     model = ROOT/'src/snowbot_description/urdf/snowbot_control.urdf'
-    tool = robot/'bimanual_snowbot_real.json'
+    tool = ROBOT_CONFIG/'model/bimanual_snowbot_real.json'
     native = bindu/'src/control/bindu_execution/native'
     # The receipt records paired revisions; generation depends on actual inputs.
     inputs = [Path(position.__file__), ROOT/'vendor/snowbot/baseline.json', model, tool,
@@ -169,7 +289,7 @@ def assemble(bindu, workspace, *, with_impedance=None):
     # Leave site-owned parameters intact on rebuilds, including changed recipes.
     config = workspace/'vendor-position.yaml'
     if not config.exists():
-        config.write_bytes((ASSETS/'target_stream.yaml').read_bytes())
+        config.write_bytes(SERVO_DEFAULTS.read_bytes())
     files = {str(p.relative_to(vendor)): digest(p) for p in (vendor/'src').rglob('*') if p.is_file()}
     if saved:
         for name, value in files.items():
@@ -353,7 +473,8 @@ def trace_scheduling(workspace, *, tracefs=None, startup_window=False):
         write('trace',''); write('tracing_on',1)
         print('SCHED_TRACE_READY：独立内核环形缓冲；请在其他终端启动base。Ctrl+C仅结束采集。',flush=True)
         while not stopped.is_set():
-            candidates = list((workspace/'startup-logs').glob('services-*/servo.log'))
+            candidates = [*(workspace/'startup-logs').glob('services-*/servo.log'),
+                          *(workspace/'runs/base').glob('*/servo.log')]
             latest = max(candidates,key=lambda p:p.stat().st_mtime_ns) if candidates else None
             if latest is not None and latest != source and noticed_ns is None:
                 source, control_source, offsets, tids, identified_ns = latest, None, {}, {}, {}
@@ -361,7 +482,8 @@ def trace_scheduling(workspace, *, tracefs=None, startup_window=False):
                 for event,expression in sched_event_filters([],startup_window=startup_window).items():write('events/sched/'+event+'/filter',expression)
                 write('trace','');write('tracing_on',1);configured=set()
             if source is not None:
-                controls = list((workspace.parent/'dependencies/bindu/log/vr').glob('*/control.log'))
+                controls = [*(workspace.parent/'dependencies/bindu/log/vr').glob('*/control.log'),
+                            *(workspace/'runs/vr').glob('*/control.log')]
                 latest_control = max(controls,key=lambda p:p.stat().st_mtime_ns) if controls else None
                 if latest_control != control_source and noticed_ns is None:
                     if control_source is not None:offsets.pop(str(control_source),None)
@@ -611,24 +733,27 @@ def copy_service_output(name, child, writer, fault_log=None):
         child.stdout.close()
 
 
-def base_commands(workspace, execution_mode='impedance'):
+def base_commands(workspace, execution_mode='impedance', *, parameters=None, logdir=None):
     vendor_env = {k:v for k,v in os.environ.items() if k in
         ('HOME', 'USER', 'LANG', 'TERM', 'ROS_DOMAIN_ID', 'RMW_IMPLEMENTATION', 'FASTDDS_BUILTIN_TRANSPORTS', 'IMPEDANCE_PARAMS_YAML', 'BINDU_TIMING_TRACE')}
     vendor_env['PATH'] = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+    if logdir:
+        vendor_env['ROS_LOG_DIR'] = str(logdir/'ros-log')
     shell = ['bash', '--noprofile', '--norc', '-ec',
              'source "$1/tools/deployment/snowbot_vendor/env_118.sh" "$2/vendor"; shift 2; exec stdbuf -oL -eL "$@"',
              'snowbot-vendor', str(ROOT), str(workspace)]
     sudo = ['sudo', '-n', 'env', *[k+'='+vendor_env[k] for k in
-            ('ROS_DOMAIN_ID', 'RMW_IMPLEMENTATION', 'FASTDDS_BUILTIN_TRANSPORTS', 'IMPEDANCE_PARAMS_YAML', 'BINDU_TIMING_TRACE') if k in vendor_env]]
+            ('ROS_DOMAIN_ID', 'RMW_IMPLEMENTATION', 'FASTDDS_BUILTIN_TRANSPORTS', 'IMPEDANCE_PARAMS_YAML',
+             'BINDU_TIMING_TRACE', 'ROS_LOG_DIR') if k in vendor_env]]
     return (
         ('servo', [*sudo, *shell, 'ros2', 'run', 'snowbot_servo_control', 'servo_node',
-                   '--ros-args', '--params-file', str(workspace/'vendor-position.yaml'),
+                   '--ros-args', '--params-file', str(parameters or workspace/'vendor-position.yaml'),
                    '-p', 'execution_mode:='+execution_mode], vendor_env),
         ('middle', [*sudo, *shell, 'ros2', 'run', 'snowbot_dual_arm_control', 'dual_arm_control_node'], vendor_env),
         ('upper', [*shell, 'ros2', 'launch', 'robot_control', 'robot_control.launch.py', 'control_source:=topic'], vendor_env))
 
 
-def services(bindu, workspace, execution_mode='impedance'):
+def services(bindu, workspace, execution_mode='impedance', *, machine_name=None, machine=None):
     """Operator-run native chain; the upper application has its own terminal."""
     import rclpy
     from rclpy.signals import SignalHandlerOptions
@@ -636,7 +761,24 @@ def services(bindu, workspace, execution_mode='impedance'):
     from snowbot_bringup.visualization.snowbot_diagnostics import DiagnosticWriter
 
     require_stopped(bindu)  # Do not start a second EtherCAT/controller chain.
-    logdir = workspace/'startup-logs'/('services-'+time.strftime('%Y%m%d-%H%M%S')+f'-{os.getpid()}')
+    stamp = time.strftime('%Y%m%d-%H%M%S')+f'-{os.getpid()}'
+    logdir = workspace/'startup-logs'/('services-'+stamp)
+    parameters = workspace/'vendor-position.yaml'
+    if machine_name:
+        import yaml
+        logdir = workspace/'runs/base'/stamp
+        logdir.mkdir(parents=True, exist_ok=False)
+        (logdir/'ros-log').mkdir()
+        parameters = logdir/'vendor-position.yaml'
+        rendered = servo_parameters(machine)
+        values = yaml.safe_load(rendered)['/servo_node']['ros__parameters']
+        parameters.write_text(rendered)
+        sources = [SERVO_DEFAULTS, MACHINES/(machine_name+'.json')]
+        (logdir/'session.json').write_text(json.dumps(dict(
+            run_id=stamp, execution_mode=execution_mode,
+            domain_id=int(os.environ.get('ROS_DOMAIN_ID','0')),
+            servo_parameters=dict(path=str(parameters), sha256=digest(parameters), values=values),
+            sources={str(p):digest(p) for p in sources}), indent=2)+'\n')
     console = ServiceConsole(initializing=True)
     writer = DiagnosticWriter(logdir/'process-output.jsonl', echo=console)
     stopped, children, readers = threading.Event(), [], []
@@ -649,7 +791,7 @@ def services(bindu, workspace, execution_mode='impedance'):
         node.create_subscription(PositionSessionState, '/bindu/position/'+layer+'_state',
             lambda msg, layer=layer: states.update({layer:msg}), 1)
 
-    plan = base_commands(workspace, execution_mode)
+    plan = base_commands(workspace, execution_mode, parameters=parameters, logdir=logdir if machine_name else None)
 
     def ready(name):
         state = states.get(name)
@@ -665,7 +807,7 @@ def services(bindu, workspace, execution_mode='impedance'):
             fault_log = logdir/'first-bad-cycle.log'
             try:
                 import yaml
-                config = yaml.safe_load((workspace/'vendor-position.yaml').read_text())
+                config = yaml.safe_load(parameters.read_text())
                 interface = config['/servo_node']['ros__parameters'].get('ethercat_interface', 'enp2s0')
                 fault_log.touch()
                 with (logdir/'ethercat-capture.log').open('w') as log:
@@ -744,22 +886,46 @@ def base_mode(states):
     return mode
 
 
-def executor_command(cfg, runs, execution_mode, namespace):
+def operator_config(workspace, cfg, machine):
+    files = dict(robot_config=cfg/'model/robot_snowbot_real.json',
+                 profile=cfg/'model/snowbot_real_position.json',
+                 parameters_config=cfg/'control/runtime_parameters.json',
+                 gripper_config=cfg/'devices/grippers.json')
+    site_path = workspace/'upper/site.json'
+    if machine:
+        from bindu_contracts.resources import resource_file
+        from bindu_runtime.robot_setup import RobotSetup
+        args = machine_site(machine, source_configs=True)['arguments']
+        for key in ('robot_config', 'parameters_config', 'gripper_config'):
+            if args.get(key):
+                files[key] = resource_file(args[key], owner=site_path)
+        files['profile'] = RobotSetup.load(files['robot_config']).profile_path
+    else:
+        args = json.loads(site_path.read_text())['arguments']
+    return args, files
+
+
+def executor_command(files, settings, runs, execution_mode, namespace):
     return ['ros2', 'launch', 'snowbot_bringup', 'snowbot_adapter.launch.py',
             'runtime_mode:=real', 'device_backend:=snowbot_vendor', 'namespace:='+namespace,
-            'vendor_namespace:=/', 'profile:='+str(cfg/'snowbot_real_position.json'),
-            'parameters_config:='+str(cfg/'runtime_parameters.json'),
-            'gripper_config:='+str(cfg/'grippers.json'),
+            'vendor_namespace:=/', 'profile:='+str(files['profile']),
+            'parameters_config:='+str(files['parameters_config']),
+            'gripper_config:='+str(files['gripper_config']),
             'execution_mode:='+execution_mode, 'command_enabled:=true',
-            'trajectory_max_velocity:=1.25', 'trajectory_max_acceleration:=4.5',
-            'trajectory_max_jerk:=259.2',
+            *[f'{key}:={settings[key]}' for key in
+              ('trajectory_max_velocity', 'trajectory_max_acceleration', 'trajectory_max_jerk')],
             'recording_mode:=compact', 'output:='+str(runs)]
 
 
-def replay_commands(frontend, cfg, runs, execution_mode, stamp):
+def replay_commands(frontend, cfg, runs, execution_mode, stamp, *, files=None, namespace=None):
     common = [sys.executable, '-u', '-m', 'snowbot_bringup.runtime.snowbot_primitive_replay',
               '--library', str(cfg/'primitive-library/manifest.json'),
               '--execution-mode', execution_mode, '--execute']
+    if files:
+        common += ['--robot-config', str(files['robot_config']),
+                   '--parameters-config', str(files['parameters_config']),
+                   '--gripper-config', str(files['gripper_config']),
+                   '--namespace', namespace]
     result = []
     if frontend in ('replay', 'prepare'):
         result.append([*common, '--action', 'Prepare', '--speed', '0.5', '--output', str(runs/f'Prepare-{stamp}.jsonl')])
@@ -768,7 +934,7 @@ def replay_commands(frontend, cfg, runs, execution_mode, stamp):
     return result
 
 
-def operator(bindu, workspace, frontend, *, home=False):
+def operator(bindu, workspace, frontend, *, home=False, machine_name=None, machine=None):
     """Wait for the base, then own either VR or the replay executor/client."""
     # Invocation-local choice, inherited by either the VR or replay executor.
     os.environ['SNOWBOT_STARTUP_HOME'] = '1' if home else '0'
@@ -816,11 +982,29 @@ def operator(bindu, workspace, frontend, *, home=False):
         mode = base_mode(states)
         print('BASE_CONNECTED execution_mode='+mode, flush=True)
         if frontend != 'vr':
-            namespace = json.loads((workspace/'upper/site.json').read_text())['arguments']['namespace'].strip('/')
+            from snowbot_hardware.parameters import load_parameters
+            cfg = Path(get_package_share_directory('snowbot_bringup'))/'config/robots/snowbot'
+            site, files = operator_config(workspace, cfg, machine)
+            namespace = site['namespace'].strip('/')
             lock = startup_lock(int(os.environ.get('ROS_DOMAIN_ID', '0')), namespace)
             stamp = time.strftime('%Y%m%d-%H%M%S')+f'-{os.getpid()}'
-            runs = workspace/'primitive-runs'; runs.mkdir(parents=True, exist_ok=True)
+            settings = load_parameters(files['parameters_config'])
+            runs = workspace/'primitive-runs'
             logdir = workspace/'startup-logs'/('replay-'+stamp)
+            child_env = None
+            if machine_name:
+                logdir = runs = workspace/'runs/replay'/stamp
+                logdir.mkdir(parents=True, exist_ok=False)
+                child_env = dict(os.environ, ROS_LOG_DIR=str(logdir/'ros-log'))
+                sources = {*files.values(), MACHINES/(machine_name+'.json'),
+                           MACHINES.parent/'snowbot_vr_real.json'}
+                (logdir/'session.json').write_text(json.dumps(dict(
+                    run_id=stamp, execution_mode=mode, namespace=namespace,
+                    domain_id=int(os.environ.get('ROS_DOMAIN_ID','0')),
+                    runtime_parameters=settings, sources={str(p):digest(p) for p in sorted(sources)}),
+                    indent=2)+'\n')
+            else:
+                runs.mkdir(parents=True, exist_ok=True)
             print(f'LOGS {logdir}', flush=True)
             writer = DiagnosticWriter(logdir/'process-output.jsonl', echo=ServiceConsole())
             def event(msg):
@@ -828,9 +1012,8 @@ def operator(bindu, workspace, frontend, *, home=False):
                     writer.record_log('executor-events', dict(name=msg.component, level=40,
                         message=msg.state+':'+msg.code, text=f'[executor] {msg.state}: {msg.code}\n'), text=True)
             node.create_subscription(RuntimeEvent, '/'+namespace+'/events', event, 100)
-            cfg = Path(get_package_share_directory('snowbot_bringup'))/'config/robots/snowbot'
-            child = popen_group(executor_command(cfg, runs, mode, namespace),
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+            child = popen_group(executor_command(files, settings['replay'], runs, mode, namespace),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', env=child_env)
             children.append(('executor', child))
             reader = threading.Thread(target=copy_service_output, args=('executor', child, writer), daemon=True)
             reader.start(); readers.append(reader)
@@ -853,9 +1036,9 @@ def operator(bindu, workspace, frontend, *, home=False):
                                 lambda:rclpy.spin_once(node, timeout_sec=.05), stopped):
                 return 0
             print('EXECUTOR_READY', flush=True)
-            for command in replay_commands(frontend, cfg, runs, mode, stamp):
+            for command in replay_commands(frontend, cfg, runs, mode, stamp, files=files, namespace=namespace):
                 # The interactive client shares this terminal's foreground group.
-                client = subprocess.Popen(command)
+                client = subprocess.Popen(command, env=child_env)
                 while client.poll() is None and not stopped.is_set():
                     rclpy.spin_once(node, timeout_sec=.05)
                     if child.poll() is not None:
@@ -890,11 +1073,12 @@ def operator(bindu, workspace, frontend, *, home=False):
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
     if frontend == 'vr' and mode is not None and not result and not stopped.is_set():
-        x86(bindu, workspace, 'start', '--enable-commands', '--execution-mode', mode, replace=True)
+        start_vr(bindu, workspace, machine_name, machine,
+                 '--enable-commands', '--execution-mode', mode, replace=True)
     return result
 
 
-def open_grippers(workspace):
+def open_grippers(workspace, machine=None):
     import rclpy
     from rclpy.signals import SignalHandlerOptions
     from ament_index_python.packages import get_package_share_directory
@@ -902,14 +1086,14 @@ def open_grippers(workspace):
     from snowbot_hardware.adapter import SnowbotAdapter
     from snowbot_hardware.gripper_node import run_gripper_open
 
-    site = json.loads((workspace/'upper/site.json').read_text())['arguments']
+    cfg = Path(get_package_share_directory('snowbot_bringup'))/'config/robots/snowbot'
+    site, files = operator_config(workspace, cfg, machine)
     namespace = site['namespace'].strip('/')
     lock = startup_lock(int(os.environ.get('ROS_DOMAIN_ID', '0')), namespace)
-    cfg = Path(get_package_share_directory('snowbot_bringup'))/'config/robots/snowbot'
-    parameters = dict(runtime_mode='real', profile=str(cfg/'snowbot_real_position.json'),
+    parameters = dict(runtime_mode='real', profile=str(files['profile']),
         execution_mode=site['execution_mode'], command_enabled='false', gripper_only='true',
-        startup_home='false', gripper_config=str(cfg/'grippers.json'),
-        parameters_config=str(cfg/'runtime_parameters.json'))
+        startup_home='false', gripper_config=str(files['gripper_config']),
+        parameters_config=str(files['parameters_config']))
     args = ['--ros-args', '-r', '__ns:=/'+namespace]
     for key, value in parameters.items():
         args += ['-p', key+':='+value]
@@ -933,7 +1117,8 @@ def open_grippers(workspace):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('prepare', 'build', 'start', 'plan', 'services', 'operator', 'open-grippers', 'trace-scheduling'))
+    parser.add_argument('command', choices=('prepare', 'build', 'check', 'start', 'plan',
+                                             'services', 'operator', 'open-grippers', 'trace-scheduling'))
     parser.add_argument('--workspace', type=Path, default=ROOT/'artifacts/robot')
     parser.add_argument('--startup-window',nargs='?',choices=('base','adapter','hold','follow'),const='base',
                         help='trace-scheduling: base/adapter capture 15 seconds; hold waits for a fault; follow waits for a PICO PDO command fault')
@@ -953,8 +1138,8 @@ def main(argv=None):
     try:
         machine_name, machine = machine_config(workspace, options.machine)
         os.environ.setdefault('ROS_DOMAIN_ID', str(machine.get('ros_domain_id', 0)))
-        if extra and options.command != 'start':
-            raise ValueError('Extra arguments are only accepted by start')
+        if extra and options.command not in ('check', 'start'):
+            raise ValueError('Extra arguments are only accepted by check/start')
         if options.no_impedance and options.command != 'services':
             raise ValueError('--no-impedance belongs to the base startup only')
         if options.home and options.command != 'operator':
@@ -974,14 +1159,17 @@ def main(argv=None):
             distro = require_platform()
         bindu = locked_bindu(existing, acquire=options.command in ('prepare', 'build'))
         if options.command == 'open-grippers':
-            return open_grippers(workspace)
+            return open_grippers(workspace, machine)
         if options.command == 'services':
-            return services(bindu, workspace, 'position' if options.no_impedance else 'impedance')
+            return services(bindu, workspace, 'position' if options.no_impedance else 'impedance',
+                            machine_name=machine_name, machine=machine)
         if options.command == 'operator':
-            return operator(bindu, workspace, options.frontend, home=options.home)
-        if options.command == 'start':
-            # x86_real start already performs the runtime precheck exactly once.
-            x86(bindu, workspace, 'start', *extra)
+            return operator(bindu, workspace, options.frontend, home=options.home,
+                            machine_name=machine_name, machine=machine)
+        if options.command in ('check', 'start'):
+            if options.command == 'check':
+                extra.append('--check')
+            start_vr(bindu, workspace, machine_name, machine, *extra)
             return 0
         if options.command == 'build' and not (workspace/'upper/deployment.json').is_file():
             raise ValueError('Run prepare once before build')
@@ -1004,6 +1192,8 @@ def main(argv=None):
                 x86(bindu, workspace, 'prepare', '--vendor-setup', vendor/'install/local_setup.bash',
                     '--application-source', ROOT)
         configure_machine(workspace, machine_name, machine)
+        if machine_name is None:
+            migrate_legacy_site_paths(workspace)
         with build_stage('upper-build'):
             x86(bindu, workspace, 'build')
         with build_stage('receipt'):

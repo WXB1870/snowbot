@@ -153,8 +153,8 @@ class GripperOnlyTests(unittest.TestCase):
         from snowbot_hardware.gripper import GripperController, SIDES, GROUPS, JOINTS
         root = Path(__file__).resolve().parents[2]
         cfg = root/'src/snowbot_bringup/config/robots/snowbot'
-        self.profile = Profile.load(cfg/'snowbot_real_position.json')
-        config = load_mode_config(cfg/'grippers.json', 'real')
+        self.profile = Profile.load(cfg/'model/snowbot_real_position.json')
+        config = load_mode_config(cfg/'devices/grippers.json', 'real')
         self.clock, self.sent, self.goals = 10., [], {}
         self.q = {JOINTS[s]: config['grippers'][s]['closed'] for s in SIDES}
         self.health = dict(sample=1, operation_enabled_mask=0xfffff)

@@ -15,7 +15,7 @@ CONFIG = package_share('snowbot_bringup')/'config/robots/snowbot'
 
 class HeadTests(unittest.TestCase):
     def setUp(self):
-        self.profile = Profile.load(CONFIG/'snowbot_real_position.json')
+        self.profile = Profile.load(CONFIG/'model/snowbot_real_position.json')
         self.core = HeadTeleop(self.profile)
         self.now, self.seq, self.source = 10., 0, 'vr'
         self.q = dict(zip(NAMES, (.2, -.1)))
@@ -160,7 +160,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(n.head.core.ingest.call_count,2)
 
     def node(self, *, simulation=False, enabled=True):
-        profile = Profile.load(CONFIG/'snowbot_real_position.json')
+        profile = Profile.load(CONFIG/'model/snowbot_real_position.json')
         joints = S(name=list(NAMES), position=[.2, -.1], velocity=[0., 0.])
         return S(profile=profile, simulation=simulation, now=lambda: self.now,
             get_parameter=lambda name: S(value=enabled),

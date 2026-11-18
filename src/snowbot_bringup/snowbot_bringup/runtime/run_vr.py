@@ -83,6 +83,11 @@ def check(args):
         raise ValueError('部署、工具、PICO 和夹爪配置范围不匹配')
     from snowbot_bringup.runtime.runtime_check import check_runtime
     report = check_runtime(args.deployment, robot)
+    report['runtime_parameters'] = dict(path=args.deployment['parameters_config'], values=args.runtime_parameters)
+    limit = ground_clearance_record(args, robot, args.config)
+    if limit:
+        report['vr_ground_limit'] = limit
+        print(f"VR 最小目标离地间隙 {limit['min_clearance_m']:g} m，配置 {limit['path']}", flush=True)
     print('VR_SOFTWARE_CHECK_OK：依赖、配置、消息字段与 TLS 检查通过；不表示机器人接口可用。')
     if args.deployment['runtime_mode'] == 'real':
         requested = getattr(args, 'check_robot', False)
@@ -96,6 +101,21 @@ def check(args):
         else:
             print('ROBOT_INTERFACE_NOT_CHECKED：未校验在线端点和实测样本。')
     return report
+
+
+def ground_clearance_record(args, robot, deployment_path):
+    if args.deployment.get('tool_input_source') != 'vr':
+        return None
+    from bindu_contracts.teleoperation import load_tool_config, vr_ground_clearance_m
+    clearance = args.deployment.get('vr_min_ground_clearance_m')
+    if clearance is not None:
+        source = getattr(args, 'ground_clearance_source', None) or deployment_path
+        return dict(min_clearance_m=vr_ground_clearance_m(clearance), path=str(source))
+    ground = load_tool_config(robot.tool_config).get('vr_ground_limit')
+    if ground is not None:
+        return dict(min_clearance_m=-ground['max_penetration_m'],
+                    path=ground.get('clearance_config', str(robot.tool_config)))
+    return None
 
 
 def stop_group(process, grace=12.):
@@ -128,7 +148,12 @@ def stop_group(process, grace=12.):
 def run(args):
     if args.check or args.declare_load:
         return run_session(args, None)
-    args.output.mkdir(parents=True, exist_ok=False)
+    # The managed launcher reserves the output directory for its generated
+    # recipe. Standalone calls still require an unused output directory.
+    managed = (getattr(args, 'ground_clearance_source', None) is not None and
+               args.config == args.output/'site.json')
+    if not managed:
+        args.output.mkdir(parents=True, exist_ok=False)
     manifest = dict(schema=1, run_id=args.run_id, started_at=time.time(),
         phase='preflight', domain_id=args.domain_id, namespace=args.namespace,
         effective_arguments=dict(args.deployment))
@@ -137,7 +162,8 @@ def run(args):
     def save():
         path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2)+'\n')
 
-    save()
+    with path.open('x') as stream:
+        stream.write(json.dumps(manifest, ensure_ascii=False, indent=2)+'\n')
     print(f'本次记录：{path}', flush=True)
     try:
         # Capture the installed build separately from the tool currently running.
@@ -237,17 +263,9 @@ def run_session(args, manifest):
             # Keep CLI overrides next to file provenance; the selected site may
             # differ from the values actually passed to the control processes.
             manifest['effective_arguments'] = dict(args.deployment)
-            if args.deployment.get('tool_input_source') == 'vr':
-                from bindu_contracts.teleoperation import load_tool_config, vr_ground_clearance_m
-                clearance = args.deployment.get('vr_min_ground_clearance_m')
-                if clearance is not None:
-                    manifest['vr_ground_limit'] = dict(min_clearance_m=vr_ground_clearance_m(clearance),
-                                                       path=snapshot['sources']['deployment']['path'])
-                else:
-                    ground = load_tool_config(robot.tool_config).get('vr_ground_limit')
-                    if ground is not None:
-                        manifest['vr_ground_limit'] = dict(min_clearance_m=-ground['max_penetration_m'],
-                            path=ground.get('clearance_config', str(robot.tool_config)))
+            limit = ground_clearance_record(args, robot, snapshot['sources']['deployment']['path'])
+            if limit:
+                manifest['vr_ground_limit'] = limit
             (args.output/'session.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2))
             print(f"配置：{args.config}，sha256={snapshot['sha256']}，写入={args.deployment.get('command_enabled','false')}", flush=True)
             if 'vr_ground_limit' in manifest:
@@ -341,6 +359,7 @@ def parse_args(argv=None):
     parser.add_argument('--record-inputs',action='store_true',
                         help='完整保留观察端收到的VR输入与计时，供离线回放；其他诊断仍抽样')
     parser.add_argument('--check', action='store_true', help='显式检查环境、配置和证书')
+    parser.add_argument('--ground-clearance-source', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--check-robot', action='store_true', help='配合 --check，只读核对机器人端点、实测反馈和保护状态')
     parser.add_argument('--enable-commands', action='store_true',
                         help='为本次真机位置或阻抗会话开放运动写入；由实际节点检查就绪，不修改现场配方')
@@ -378,14 +397,22 @@ def parse_args(argv=None):
     from bindu_runtime.teleop_deployment import load_deployment, execution_backend
     if args.config is None:
         args.config = package_share('snowbot_bringup')/'config/deployments/snowbot_vr_sim.json'
-    args.launch,args.deployment=load_deployment(args.config,get_package_share_directory('bindu_runtime'))
+    try:
+        args.launch,args.deployment=load_deployment(args.config,get_package_share_directory('bindu_runtime'))
+    except ValueError as exc:
+        if args.ground_clearance_source and str(exc)=='VR_MIN_GROUND_CLEARANCE_M':
+            raise ValueError(f'{args.ground_clearance_source}: arguments.vr_min_ground_clearance_m: {exc}') from exc
+        raise
     args.launch_package=json.loads(Path(args.config).read_text()).get('robot_package','bindu_runtime')
     d=args.deployment
     if args.execution_mode:
         d['execution_mode'] = args.execution_mode
     from snowbot_hardware.parameters import default_path, load_parameters, validate_pico_timing, load_mode_config
     d['parameters_config']=d.get('parameters_config') or str(default_path())
-    args.runtime_parameters=load_parameters(d['parameters_config'])
+    try:
+        args.runtime_parameters=load_parameters(d['parameters_config'])
+    except ValueError as exc:
+        raise ValueError(f"{d['parameters_config']}: {exc}") from exc
     if args.enable_commands:
         if (d.get('runtime_mode') != 'real' or d.get('device_backend') != 'snowbot_vendor' or
                 d.get('execution_mode', 'position') not in ('position','impedance') or args.physics or args.declare_load):
@@ -399,7 +426,7 @@ def parse_args(argv=None):
     if args.execution_mode or args.physics:
         d['device_backend']=execution_backend(d['runtime_mode'],d['device_backend'],d.get('execution_mode','position'))
     if d.get('device_backend')=='external_simulation' and not d.get('physics_config'):
-        d['physics_config']=str(package_share('snowbot_bringup')/'config/robots/snowbot/snowbot_shovel_physics.json')
+        d['physics_config']=str(package_share('snowbot_bringup')/'config/robots/snowbot/simulation/snowbot_shovel_physics.json')
     if (args.launch!='robot_teleop.launch.py' or
             d.get('pico_enabled')!='true' or d.get('vr_enabled')!='true'):
         parser.error('此入口要求启用 PICO 和 VR 的部署配置')

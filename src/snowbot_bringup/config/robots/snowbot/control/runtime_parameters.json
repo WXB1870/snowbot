@@ -47,7 +47,10 @@
     "renewal_period_s": 0.5,
     "rpc_timeout_s": 0.25,
     "start_lead_s": 0.12,
-    "state_max_age_s": 0.2
+    "state_max_age_s": 0.2,
+    "trajectory_max_velocity": 1.25,
+    "trajectory_max_acceleration": 4.5,
+    "trajectory_max_jerk": 259.2
   },
   "execution": {
     "stop_confirmation_window_s": 0.1,

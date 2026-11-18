@@ -94,7 +94,7 @@ def scenario(out, mode, websocket=False, ordinary=False, physics=False, replay=N
     source=dict(buttons=[0,0],trigger=[0.,0.],grip=0.,grips=None,delta=0.,deltas=[0.,0.],stream=False,seq=0,head_tracking_id=token)
     counters=[ButtonCounters(),ButtonCounters()]
     vr=node.create_publisher(VRInput,ns+'/teleop/vr/raw',10)
-    fixture=load_mode_config(CFG/'teleop.json','simulation')
+    fixture=load_mode_config(CFG/'control/teleop.json','simulation')
     # Ordinary arms start at zero; held-tool A returns over certified nodes.
     fixture['device_initial_positions_rad']={n:0. for n in fixture['device_initial_positions_rad']}
     if replay:
@@ -178,7 +178,7 @@ def scenario(out, mode, websocket=False, ordinary=False, physics=False, replay=N
         wait(ready,5.)
         value=json.loads((out/(mode+'-observer.json')).read_text())['end_effector_errors']
         assert value['runtime_mode']==mode and value['source']=='关节反馈 FK'
-        tool_cfg=json.loads((CFG/'bimanual_snowbot_real.json').read_text())
+        tool_cfg=json.loads((CFG/'model/bimanual_snowbot_real.json').read_text())
         limit_mm=tool_cfg['grasp_position_tolerance_m']*1000
         assert value['position_limit_mm']==limit_mm and value['coupled'][0]<limit_mm,value
         checks.append(grasp+' measured FK tracking/coupling errors are available to the display observer')
@@ -220,7 +220,7 @@ def scenario(out, mode, websocket=False, ordinary=False, physics=False, replay=N
             assert views[-1]['load_state']=='unknown' and views[-1]['teleop_mode']==expected_mode
             if stop_boundary:
                 from bindu_contracts.profile import Profile
-                profile=Profile.load(CFG/'snowbot_real_position.json')
+                profile=Profile.load(CFG/'model/snowbot_real_position.json')
                 assert initial['arm_r_joint_3']<profile.limits['arm_r_joint_3'][0]
                 source['buttons'][1]=1
                 wait(lambda:len(accepted)>0,35.)
@@ -389,7 +389,7 @@ def scenario(out, mode, websocket=False, ordinary=False, physics=False, replay=N
             sys.path.insert(0,str(ROOT))
             from snowbot_bringup.visualization.snowbot_errors import pinocchio_fk
             from bindu_kinematics.tool_geometry import coupling_metrics
-            tool_cfg=json.loads((CFG/'bimanual_snowbot_real.json').read_text())
+            tool_cfg=json.loads((CFG/'model/bimanual_snowbot_real.json').read_text())
             robot_meta=json.loads((out/'unified-session/session.json').read_text())
             from bindu_runtime.robot_setup import RobotSetup
             robot=RobotSetup.load(robot_meta['configs']['robot_config']['path']);fk=pinocchio_fk(robot.urdf,tool_cfg)

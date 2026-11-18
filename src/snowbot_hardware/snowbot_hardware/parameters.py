@@ -34,7 +34,8 @@ _FIELDS = {'teleop': ('input_max_age_s', 'feedback_max_age_s', 'command_ttl_s'),
           'motion_completion_grace_s',
           'validation_worker_timeout_s'),
  'gripper': ('vr_input_max_age_s', 'max_tick_gap_s', 'lease_ttl_s', 'request_ttl_s'),
- 'replay': ('period_s', 'command_ttl_s', 'renewal_period_s', 'rpc_timeout_s', 'start_lead_s', 'state_max_age_s'),
+ 'replay': ('period_s', 'command_ttl_s', 'renewal_period_s', 'rpc_timeout_s', 'start_lead_s', 'state_max_age_s',
+            'trajectory_max_velocity', 'trajectory_max_acceleration', 'trajectory_max_jerk'),
  'execution': ('target_stream_brake_lead_s', 'stop_confirmation_window_s',
                'held_reference_velocity_tolerance_rad_s',
                'startup_hold_ttl_s',
@@ -60,7 +61,7 @@ _INTEGER_FIELDS = frozenset(('controller_fps','pdo_capacity','queue_capacity','c
 
 def default_path():
     from bindu_contracts.resources import package_share
-    return package_share('snowbot_bringup')/'config/robots/snowbot/runtime_parameters.json'
+    return package_share('snowbot_bringup')/'config/robots/snowbot/control/runtime_parameters.json'
 
 
 def _parameter_object(values):

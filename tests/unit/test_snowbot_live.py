@@ -507,7 +507,7 @@ class SimulationEntryTests(unittest.TestCase):
         share=package_share('snowbot_bringup')
         for suffix,mode in (('real','real'),('sim','simulation')):
             recipe=json.loads((share/f'config/deployments/snowbot_vr_{suffix}.json').read_text())
-            selected=load_mode_config(share/'config/robots/snowbot/teleop.json',mode)
+            selected=load_mode_config(share/'config/robots/snowbot/control/teleop.json',mode)
             with tempfile.TemporaryDirectory() as directory:
                 root=Path(directory);pico=root/'teleop.json';site=root/'site.json'
                 recipe['arguments']['pico_config']=str(pico);site.write_text(json.dumps(recipe))
@@ -538,7 +538,7 @@ class SimulationEntryTests(unittest.TestCase):
                 self.assertEqual(Path(args.cert_file),(base/'server.crt').resolve())
                 self.assertEqual(Path(args.key_file),(base/'server.key').resolve())
                 self.assertIn('host:=0.0.0.0',control)
-                selected=str(package_share('snowbot_bringup')/'config/robots/snowbot/runtime_parameters.json')
+                selected=str(package_share('snowbot_bringup')/'config/robots/snowbot/control/runtime_parameters.json')
                 self.assertEqual(args.deployment['parameters_config'],selected)
                 self.assertIn('parameters_config:='+selected,control)
                 self.assertEqual(display[display.index('--parameters-config')+1],selected)
@@ -671,6 +671,29 @@ from snowbot_bringup.simulation import scene,physics,kinematic_scene
             args.check=False
             with self.assertRaises(FileExistsError):entry.run(args)
             self.assertEqual(marker.read_text(),'previous session')
+
+    def test_managed_run_records_the_machine_clearance_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            output = root/'vr-run'
+            output.mkdir()
+            recipe = output/'site.json'
+            template = package_share('snowbot_bringup')/'config/deployments/snowbot_vr_real.json'
+            selected = json.loads(template.read_text())
+            selected['arguments']['vr_min_ground_clearance_m'] = 0.0
+            recipe.write_text(json.dumps(selected))
+            source = root/'orin.json'
+            args = entry.parse_args(['--config', str(recipe), '--ground-clearance-source', str(source),
+                                     '--output', str(output), '--duration', '.001', '--no-diagnostics'])
+            with patch('snowbot_bringup.visualization.snowbot_diagnostics.access_host', return_value='127.0.0.1'), \
+                    patch.object(entry.subprocess, 'Popen', return_value=S(poll=lambda: None)), \
+                    patch.object(entry, 'stop_group', return_value=True):
+                self.assertEqual(entry.run(args), 0)
+                with self.assertRaises(FileExistsError):
+                    entry.run(args)
+            record = json.loads((output/'session.json').read_text())
+            self.assertEqual(record['vr_ground_limit'], dict(min_clearance_m=0.0, path=str(source)))
+            self.assertEqual(record['configuration']['sources']['deployment']['path'], str(recipe))
 
     def test_partial_start_failure_drains_and_closes_the_shared_process_log_writer(self):
         with tempfile.TemporaryDirectory() as directory:

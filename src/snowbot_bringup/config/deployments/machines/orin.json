@@ -1,10 +1,11 @@
 {
   "ros_domain_id": 88,
-  "ethercat_interface": "enP5p5s0",
+  "ethercat_interface": "enP5p3s0",
   "position_control_fifo": true,
   "arguments": {
-    "base_config": "package://snowbot_bringup/config/robots/snowbot/snowbot_base_orin.json",
+    "base_config": "package://snowbot_bringup/config/robots/snowbot/devices/snowbot_base_orin.json",
     "execution_mode": "impedance",
+    "vr_min_ground_clearance_m": 0.0,
     "host": "127.0.0.1",
     "port": 8014,
     "cert_file": "~/.local/share/snowbot-vr/tls/server.crt",

@@ -9,7 +9,7 @@
   "profile": "snowbot_waist_test_position.json",
   "teleop": {
     "single_arm": {},
-    "tool": "bimanual_snowbot_real.json"
+    "tool": "../../robots/snowbot/model/bimanual_snowbot_real.json"
   },
   "position_mapping": null
 }

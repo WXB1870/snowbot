@@ -31,7 +31,7 @@
     0.35,
     0.4
   ],
-  "timing_defaults": "runtime_parameters.json",
+  "timing_defaults": "../control/runtime_parameters.json",
   "engage_seconds": 1.0,
   "pico_grasp_resume_seconds": 0.08,
   "position_scale": 1.0,
@@ -284,7 +284,7 @@
   "tool_gain": 10.0,
   "posture_gain": 0.1,
   "hierarchical_posture": false,
-  "shared_targets_from_prepare": "teleop.json",
+  "shared_targets_from_prepare": "../control/teleop.json",
   "shared_target_weight": 0.01,
   "shared_target_gain": 1.0,
   "shared_motion_weight": 0.0011,

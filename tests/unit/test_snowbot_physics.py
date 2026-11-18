@@ -62,7 +62,7 @@ class PositionPhysicsTests(unittest.TestCase):
     def setUp(self):
         # Shared-progress semantics use an explicit uniform fixture; field
         # waist/arm tuning is verified separately by the target-wire tests.
-        self.profile=replace(Profile.load(package_share("snowbot_bringup")/'config/robots/snowbot/snowbot_real_position.json'),
+        self.profile=replace(Profile.load(package_share("snowbot_bringup")/'config/robots/snowbot/model/snowbot_real_position.json'),
                              max_speed=1.5,joint_dynamics={},digest='uniform_physics_fixture')
         self.q=dict.fromkeys(self.profile.limits,0.)
         self.core=PhysicsPositionState(self.profile,'boot',self.q)
@@ -240,7 +240,7 @@ class PositionPhysicsTests(unittest.TestCase):
             with self.assertRaises(ValueError):self.core.accept(self.command(q=value),10.01,self.q)
 
     def test_live_config_uses_contact_and_no_artificial_delay(self):
-        c=json.loads((package_share("snowbot_bringup")/'config/robots/snowbot/snowbot_shovel_physics.json').read_text())
+        c=json.loads((package_share("snowbot_bringup")/'config/robots/snowbot/simulation/snowbot_shovel_physics.json').read_text())
         self.assertEqual(c['grasp_model'],'contact')
         self.assertLessEqual(c['live']['physics_dt_s'],.005)
         self.assertFalse(any('delay' in key for key in c['live']))
@@ -249,7 +249,7 @@ class PositionPhysicsTests(unittest.TestCase):
         import importlib.util,copy
         spec=importlib.util.spec_from_file_location('snowbot_isaac',Path(find_spec('snowbot_bringup.simulation.snowbot_isaac').origin))
         module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
-        c=json.loads((package_share("snowbot_bringup")/'config/robots/snowbot/snowbot_shovel_physics.json').read_text())
+        c=json.loads((package_share("snowbot_bringup")/'config/robots/snowbot/simulation/snowbot_shovel_physics.json').read_text())
         module.validate_live_config(c)
         for key,value in [('physics_dt_s',float('nan')),('max_wall_lag_s',1.),('command_timeout_s',.1),
                           ('stop_settle_s',0.),('stop_settle_s',float('nan')),('headless','true')]:
@@ -294,7 +294,7 @@ class PhysicsPositionStopTests(unittest.TestCase):
         from snowbot_hardware.physics_position import PhysicsPositionIO
         from bindu_execution.delegated_position import DelegatedPositionExecutor
         self.now=10.;self.sequence=0;self.sent=[]
-        self.profile=Profile.load(package_share("snowbot_bringup")/'config/robots/snowbot/snowbot_real_position.json')
+        self.profile=Profile.load(package_share("snowbot_bringup")/'config/robots/snowbot/model/snowbot_real_position.json')
         self.q=dict.fromkeys(self.profile.limits,0.);self.v=dict.fromkeys(self.q,0.)
         self.wire=S(health={},simulator_id='boot',failed=False,send=self.send)
         self.io=PhysicsPositionIO(self.profile,lambda g,q:None,lambda:self.now,

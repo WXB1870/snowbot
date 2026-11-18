@@ -1269,7 +1269,7 @@ class PrepareReturnPathTests(unittest.IsolatedAsyncioTestCase):
         from bindu_contracts.profile import Profile
         from snowbot_teleop.control import PicoIntent
         from tests.support.paths import BINDU_ROOT as ROOT
-        profile=Profile.load(package_share("snowbot_bringup")/'config/robots/snowbot/snowbot_real_position.json')
+        profile=Profile.load(package_share("snowbot_bringup")/'config/robots/snowbot/model/snowbot_real_position.json')
         clock=[0.];joint='arm_l_joint_1';target=.2
         lease=S(ok=True,lease_id='test',epoch=1,profile_hash=profile.digest)
         state=S(instance_id='executor',profile_hash=profile.digest,
@@ -1459,7 +1459,7 @@ class PrepareReturnPathTests(unittest.IsolatedAsyncioTestCase):
         from bindu_execution.interpolation import Curve,State
         from bindu_contracts.profile import Profile
         from tests.support.paths import BINDU_ROOT as ROOT
-        profile=Profile.load(package_share("snowbot_bringup")/'config/robots/snowbot/snowbot_real_position.json')
+        profile=Profile.load(package_share("snowbot_bringup")/'config/robots/snowbot/model/snowbot_real_position.json')
         for name in ('arm_r_joint_3','arm_l_joint_3'):
             lo,hi=profile.limits[name]
             for actual,target in ((lo-.00007,lo+.1),(hi+.00007,hi-.1)):
@@ -1942,7 +1942,7 @@ class StateTests(unittest.TestCase):
 
     def remote_parameters(self):
         from snowbot_hardware.parameters import load_parameters
-        config = package_share('snowbot_bringup') / 'config/robots/snowbot/runtime_parameters_remote_vr.json'
+        config = package_share('snowbot_bringup') / 'config/robots/snowbot/control/runtime_parameters_remote_vr.json'
         return load_parameters(config)
 
     def test_remote_pair_window_and_stream_timeout(self):

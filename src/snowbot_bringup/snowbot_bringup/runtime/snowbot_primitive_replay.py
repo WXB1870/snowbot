@@ -40,15 +40,20 @@ def execute(args, plan):
     from bindu_runtime.robot_setup import RobotSetup
     from bindu_runtime.common import stamp
 
+    from bindu_contracts.resources import package_share
     if args.robot_config is None:
-        from bindu_contracts.resources import package_share
-        args.robot_config = package_share('snowbot_bringup')/'config/robots/snowbot/robot_snowbot_real.json'
+        args.robot_config = package_share('snowbot_bringup')/'config/robots/snowbot/model/robot_snowbot_real.json'
     robot = RobotSetup.load(args.robot_config)
     from snowbot_hardware.parameters import load_parameters, load_mode_config
-    settings = load_parameters()
+    settings = load_parameters(args.parameters_config)
     from bindu_contracts.teleoperation import load_tool_config
     tool_config = load_tool_config(robot.tool_config)
-    gripper_config = load_mode_config(robot.tool_config.with_name('grippers.json'), 'real')
+    gripper_path = args.gripper_config
+    if gripper_path is None:
+        gripper_path = robot.tool_config.with_name('grippers.json')
+        if not gripper_path.is_file():
+            gripper_path = package_share('snowbot_bringup')/'config/robots/snowbot/devices/grippers.json'
+    gripper_config = load_mode_config(gripper_path, 'real')
     configured_margin = tool_config.get('posture_reference_margin_rad', 0.)
     if abs(configured_margin-plan.reference_margin_rad) > 1e-10:
         raise ValueError('REPLAY_REFERENCE_MARGIN_CONFIG_MISMATCH')
@@ -394,6 +399,8 @@ def main(argv=None):
     parser.add_argument('--execution-mode', choices=('position','impedance'), default='position',
                         help='Must match the already running backend; never switches its mode')
     parser.add_argument('--robot-config', type=Path)
+    parser.add_argument('--parameters-config', type=Path)
+    parser.add_argument('--gripper-config', type=Path)
     parser.add_argument('--tool-id')
     parser.add_argument('--namespace', default='bindu_snowbot')
     parser.add_argument('--output', type=Path)
