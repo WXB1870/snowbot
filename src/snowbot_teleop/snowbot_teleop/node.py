@@ -181,10 +181,11 @@ class PicoNode(RuntimeNode):
         validation_cfg=dict(self.tool_cfg,worker_timeout=self.runtime_parameters['pico']['validation_worker_timeout_s'])
         recovery=self.cfg.get('prepare_collision_recovery')
         if recovery is not None:
-            if not self.simulation or not self.position_contract:
-                raise ValueError('PICO_PREPARE_RECOVERY_REQUIRES_SIMULATION_POSITION')
+            if not self.position_contract:
+                raise ValueError('PICO_PREPARE_RECOVERY_REQUIRES_POSITION_CONTRACT')
             from bindu_kinematics.tool_geometry import InitialSelfCollisionRecovery
             validation_cfg['prepare_collision_recovery']=InitialSelfCollisionRecovery(recovery).config
+            self.control.collision_return_enabled=True
         validation_cfg['prepare_limit_recovery_max_rad']=self.prepare_limit_max
         validation_cfg['prepare_reference_max_offset_rad']=self.prepare_position_tolerance
         self.validation_cfg=validation_cfg
@@ -782,7 +783,7 @@ class PicoNode(RuntimeNode):
             plan['next_monitor']=now+.1
         return not self.validator.busy
 
-    async def move(self,intent,targets,duration,*,fit_duration=False,limit_exit=False,replay=None):
+    async def move(self,intent,targets,duration,*,fit_duration=False,limit_exit=False,replay=None,checked_start=None):
         self.current(intent)
         if not self.feedback().stopped:raise RuntimeError('PICO_MOTION_REQUIRES_STOP')
         arrival_tolerance=(self.prepare_position_tolerance if intent.operation=='prepare'
@@ -813,7 +814,17 @@ class PicoNode(RuntimeNode):
                 self.current(intent)
                 if time.monotonic()>deadline:raise RuntimeError('PICO_LEASE_FEEDBACK_TIMEOUT')
                 await self.pause()
-            s,q=self.reading();end=[targets.get(n,q[n]) for n in self.names]
+            if checked_start is not None:
+                held=None if self.simulation else await self.prepare_hold_reference(intent,lease=lease)
+                s,q=self.reading()
+                tolerance=prepare_start_tolerance(self.profile,self.cfg)
+                if (not joints_at_rest(s.joints,checked_start,parameters_for(self,'execution')['prepare_start_velocity_tolerance_rad_s']) or
+                        any(abs(q[n]-v)>tolerance for n,v in checked_start.items()) or
+                        held is not None and any(abs(v-checked_start[n])>tolerance for n,v in held['positions'].items())):
+                    raise RuntimeError('PREPARE_STATE_CHANGED')
+            else:
+                s,q=self.reading()
+            end=[targets.get(n,q[n]) for n in self.names]
             recovery=(getattr(self,'prepare_limit_reference',None)
                       if intent.operation=='prepare' else None)
             recovery_progress={}
@@ -1068,6 +1079,8 @@ class PicoNode(RuntimeNode):
         if allow_recovery and operation=='prepare_path' and self.cfg.get('prepare_collision_recovery'):
             operation='prepare_recovery_path'
         if self.prepare_limit_reference is not None:
+            if not allow_recovery:
+                raise RuntimeError('PREPARE_LIMIT_RECOVERY_NOT_INSIDE')
             operation='prepare_limit_recovery_path'
         self.event('PICO_PREPARE_VALIDATION',json.dumps(dict(operation=operation,load_state=self.control.load,
             load_state_checked=False,tool_present=tool_present,coupling_checked=False,
@@ -1096,7 +1109,10 @@ class PicoNode(RuntimeNode):
             raise RuntimeError('PREPARE_STATE_CHANGED')
         self.prepare_recovery=value.get('self_collision_recovery') if isinstance(value,dict) else None
         if self.prepare_recovery:
+            if self.prepare_recovery['cleared_at_joint_travel_rad']>self.prepare_recovery['max_exit_joint_travel_rad']+1e-10:
+                raise RuntimeError('PREPARE_RECOVERY_EXIT_NOT_CLEAR')
             self.event('PICO_PREPARE_RECOVERY',json.dumps(self.prepare_recovery))
+        self.prepare_checked_start=q
         return target
 
     async def confirm_tool(self,intent,mode='bimanual_tool'):
@@ -1357,10 +1373,11 @@ class PicoNode(RuntimeNode):
                             distance=max(abs(measured[n]-v) for n,v in escape.items())
                             # Rest-to-rest quintic peak speed is 1.875 * travel / time.
                             duration=max(1.,2.5*distance/recovery['max_joint_speed_rad_s'])
-                            await self.move(intent,escape,duration)
+                            await self.move(intent,escape,duration,checked_start=self.prepare_checked_start)
                             self.current(intent)
                             target=await self.validate_prepare(intent,allow_recovery=False)
-                        await self.move(intent,target,self.cfg['prepare_duration'],fit_duration=self.simulation_demo)
+                        await self.move(intent,target,self.cfg['prepare_duration'],fit_duration=self.simulation_demo,
+                                        checked_start=self.prepare_checked_start if recovery else None)
                     if getattr(self,'automatic_close_grippers',False) and not getattr(self,'independent_grippers',False) and not self.unheld_test:
                         read_only=False
                         await self.position_ops.close_grippers(intent)

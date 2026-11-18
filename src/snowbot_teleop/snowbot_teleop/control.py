@@ -106,8 +106,15 @@ class PicoControl:
         self.loading_goal = None
         self.loading_opened = [False, False]
         self.idle_input_lost = False
+        self.collision_return_enabled = False
         self.ground_recovery_enabled = False
         self.ground_recovery_since = None
+
+    def collision_return_candidate(self):
+        return (self.collision_return_enabled and self.phase=='locked' and self.fault_active and
+                self.reason.startswith('PICO_TOOL_SESSION_ENDED:SELF_COLLISION:') and
+                self.reason==(self.first_fault or {}).get('code') and
+                not (self.recovery_required or self.stop_failure or self.request_failure))
 
     def ground_recovery_candidate(self):
         reason=self.reason
@@ -192,8 +199,13 @@ class PicoControl:
         return True
 
     def lock(self, reason, now):
+        if self.collision_return_candidate() and reason!=self.reason:
+            self.reason=reason
         self.record_fault(reason, now)
-        if self.phase != 'locked' or self.pending and self.pending.operation not in ('stop','recover'):
+        self.a_since=None
+        self.armed[4]=False
+        if self.phase != 'locked' or self.pending and (self.pending.operation not in ('stop','recover') or
+                self.pending.operation=='recover' and self.pending.value=='prepare'):
             if self.guided_loading and self.phase == 'loading':
                 self.load, self.load_source = 'unknown', 'interrupted_loading'
             if reason=='PICO_INPUT_TIMEOUT':
@@ -201,7 +213,6 @@ class PicoControl:
                     input_seq=self.seq,input_stamp=self.stamp,input_age_s=now-self.stamp,
                     input_max_age_s=self.max_age,hand_stamps={f.side:f.stamp for f in self.frames or ()})
             self.phase,self.reason,self.changed_at='locked',reason,now
-            self.a_since=None
             self.ground_recovery_since=None;self.armed[0]=False
             self.supported=False
             self.emit('stop')
@@ -349,6 +360,21 @@ class PicoControl:
         release=any(f.grip<self.settings['grip_release_threshold'] for f in pair)
         independent=self.dual_modes and self.teleop_mode=='independent_arms'
         follow_release=(all(f.grip<self.settings['grip_release_threshold'] for f in pair) if independent else release or any(clutch_changed))
+        if self.collision_return_candidate() or self.reason=='COLLISION_RETURN_CHECKED':
+            # Only a continuous A hold may cross the read-only recovery barrier.
+            return_held=(states[4] and sum(states)==1 and not releases[4] and not any(clutch_changed) and
+                         self.rest(now) and all(f.grip<self.settings['grip_release_threshold'] and
+                                               f.trigger<self.settings['trigger_release_threshold'] for f in pair))
+            if not return_held:
+                self.a_since=None
+                if self.phase=='standby':
+                    self.prepare_blocked=True;self.reason='PREPARE_RELEASED'
+                    return
+            elif self.phase=='locked' and not self.pending:
+                if presses[4]:self.a_since=now
+                if self.a_since is not None and now-self.a_since>=self.prepare_hold:
+                    self.emit('recover','prepare')
+                    return
         if (self.phase=='standby' and self.reason=='PREPARE_HOLD_AFTER_GRIPPER_STOP' and
                 (any(f.grip>=self.settings['grip_release_threshold'] for f in pair) or any(clutch_changed))):
             self.a_since=None;self.prepare_blocked=True;self.reason='PREPARE_RELEASED'
@@ -567,11 +593,17 @@ class PicoControl:
             return True
         if operation=='recover':
             if success and self.rest(now):
+                continue_a=(value=='prepare' and self.collision_return_candidate() and self.a_since is not None and
+                            self.frames and 0<=now-self.stamp<=self.max_age)
                 self.phase,self.reason='standby','RECOVERED_TO_STANDBY'
                 self.fault_active=False;self.fault_acknowledged_at=now
                 self.stop_failure=self.request_failure=None;self.recovery_required=''
                 self.loading_opened=[False,False];self.armed=[False]*8
                 self.squeeze_released=[True,True];self.prepare_blocked=True
+                if continue_a:
+                    self.armed[4]=True
+                    self.prepare_blocked=False
+                    self.reason='COLLISION_RETURN_CHECKED'
             else:self.reason='RECOVERY_BLOCKED:'+(reason or 'STOP_NOT_CONFIRMED')
             return True
         if not success:
@@ -671,6 +703,7 @@ class PicoControl:
                     first_fault=self.first_fault,stop_failure=self.stop_failure,
                     request_failure=self.request_failure,fault_active=self.fault_active,
                     recovery_required=self.recovery_required,
+                    collision_return_candidate=self.collision_return_candidate(),
                     ground_recovery_candidate=self.ground_recovery_candidate(),
                     teleop_mode=self.teleop_mode,dual_modes=self.dual_modes,
                     mode_target=self.pending.value if self.pending and self.pending.operation=='select_mode' else None,
@@ -715,6 +748,9 @@ def loading_guide(view, modes):
         return dict(title='已恢复待命',detail='等待新的手柄操作；重新跟随时仍会检查当前模式的姿态、碰撞与反馈',key='握',step='recovered')
     if view.get('phase')=='ground_recovery':
         return dict(title='正在人工抬升退让',detail='继续按住左手 X；松开 X 或按 A/B/Y 停止。结束后按右手 B 复核',key='X',step='ground_recovery')
+    if view.get('collision_return_candidate'):
+        return dict(title='本体自碰撞，跟随已停止',detail='停稳后松开双侧握把和扳机，再持续按住右手 A 检查回位路径；松开 A 取消回位',
+                    key='A',step='collision_return')
     if view.get('phase')=='locked' and view.get('ground_recovery_candidate'):
         return dict(title='误差过大，进入保护',detail='确认适合向上退让，松开双侧握、扳机及 X，再长按左手 X；右手 B 仅复核待命',key='X',step='ground_recovery_request')
     phase, goal = view['phase'], view.get('loading_goal')
@@ -759,6 +795,11 @@ def loading_guide(view, modes):
                 ('PICO_TOOL_GRASP_UNCONFIRMED_UNCALIBRATED','夹爪可免标定手动开合，但尚无工具夹持确认；可继续用侧握控制各侧手臂'),
                 ('PICO_GRIPPER_CONFIRMATION_REQUIRED','尚未确认两侧夹爪处于工具要求的闭合位置；请检查实际位置反馈'),
                 ('PREPARE_TOOL_COUPLING','回准备位路径不能保持双手握持关系，已拒绝运动'),
+                ('PREPARE_RECOVERY_CONTACT_UNRESOLVED','起点接触几何无法可靠核定，回位已阻止'),
+                ('PREPARE_RECOVERY_DEEPENING','回位会加深已有的本体碰撞'),
+                ('PREPARE_RECOVERY_NEW_CONTACT','回位途中会发生新的本体碰撞'),
+                ('PREPARE_RECOVERY_PENETRATION_LIMIT','起点的模型重叠超过允许脱离范围'),
+                ('PREPARE_RECOVERY_EXIT_NOT_CLEAR','短程回撤无法完全脱离碰撞'),
                 ('SELF_COLLISION','候选姿态存在自碰撞，已拒绝运动'),
                 ('PICO_PREPARE_PRESET_REQUIRED','尚未配置现场准备位，可继续检查当前位置接合条件'))
                 if code in reason),'查看电脑端具体原因；排除后松握，再重新操作')

@@ -749,6 +749,77 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 if feedback.healthy and feedback.stamp==1.:self.assertIsNone(r.core.pending)
                 else:self.assertEqual(r.core.pending.operation,'stop')
 
+    def test_collision_lock_a_requires_a_fresh_hold_across_recovery(self):
+        collision='PICO_TOOL_SESSION_ENDED:SELF_COLLISION: arm_l_link_8 / head_link_1 t=0.0'
+        for outcome in ('continue','release','stop_fault','device_fault','stop_unconfirmed'):
+            with self.subTest(outcome=outcome):
+                r=Rig(load='held',guided=True,dual=True)
+                r.core.collision_return_enabled=True
+                r.core.lock('DEVICE_FAULT' if outcome=='device_fault' else collision,r.now)
+                r.core.drain()
+                r.complete(ok=outcome!='stop_unconfirmed',reason='PICO_STOP_UNCONFIRMED' if outcome=='stop_unconfirmed' else '')
+                r.step()
+                r.buttons[1]=1
+                self.assertEqual(r.step(),[])
+                effects=r.step(r.core.prepare_hold+.01)
+                if outcome in ('device_fault','stop_unconfirmed'):
+                    self.assertEqual(effects,[])
+                    self.assertEqual(r.core.phase,'locked')
+                    continue
+                self.assertEqual([(e.operation,e.value) for e in effects],[('recover','prepare')])
+                if outcome=='stop_fault':
+                    r.core.lock('PICO_Y_STOP',r.now)
+                    self.assertFalse(r.core.complete(effects[0].token,True,'',r.now))
+                    self.assertEqual(r.core.pending.operation,'stop')
+                    continue
+                if outcome=='release':
+                    r.buttons[1]=0;r.step()
+                    r.buttons[1]=1;r.step()
+                r.complete()
+                self.assertEqual([e.operation for e in r.step()],['prepare'] if outcome=='continue' else [])
+                if outcome=='continue':
+                    r.buttons[1]=0
+                    self.assertEqual([e.operation for e in r.step()],['stop'])
+
+    async def test_real_collision_exit_rechecks_actual_pose_before_return(self):
+        from types import SimpleNamespace as S
+        from unittest.mock import AsyncMock,Mock
+        from snowbot_hardware.parameters import load_mode_config
+        path=package_share('snowbot_bringup')/'config/robots/snowbot/control/teleop.json'
+        for still_colliding in (False,True):
+            with self.subTest(still_colliding=still_colliding):
+                node=self.production('perform','validate_prepare')
+                node.cfg=load_mode_config(path,'real')
+                node.position_contract=True;node.simulation_demo=False;node.simulation=False;node.unheld_test=False
+                node.control=S(load='held',complete=Mock());node.prepare_position_tolerance=.035
+                node.prepare_positions={'joint':.2};node.names=('joint',);node.tool_cfg={'resource_groups':['arm']}
+                node.profile=S(groups={'arm':['joint']},limits={'joint':(-1.,1.)},feedback_tolerances={'joint_position':.002})
+                node.cancel_tool=AsyncMock();node.current=Mock();node.event=Mock();node.now=lambda:1.
+                actual={'joint':0.}
+                node.reading=lambda:(S(joints=S(name=['joint'],velocity=[0.])),dict(actual))
+                checks=[];moves=[]
+                def submit(operation,token,q,target):
+                    checks.append((operation,q['joint']))
+                    if operation=='prepare_recovery_path':
+                        result={'self_collision_recovery':dict(node.cfg['prepare_collision_recovery'],
+                            exit_waypoint={'joint':.02},cleared_at_joint_travel_rad=.009)}
+                        node.validation_result=('result',token,result)
+                    elif still_colliding:
+                        node.validation_result=('error',token,'SELF_COLLISION: arm / head t=0.0')
+                    else:
+                        node.validation_result=('result',token,{})
+                    return True
+                node.validator=S(ready=True,busy=False,startup_timeout=1.,submit=submit)
+                async def move(intent,target,duration,*,checked_start,fit_duration=False):
+                    self.assertEqual(checked_start,actual)
+                    moves.append(target['joint'])
+                    actual['joint']=.005 if still_colliding else target['joint']
+                node.move=move
+                await node.perform(S(token=1,operation='prepare'))
+                self.assertEqual(checks,[('prepare_recovery_path',0.),('prepare_path',.005 if still_colliding else .02)])
+                self.assertEqual(moves,[.02] if still_colliding else [.02,.2])
+                self.assertEqual(node.control.complete.call_args.args[1],not still_colliding)
+
     async def test_prepare_closes_after_arm_arrival_and_failure_cannot_report_success(self):
         from types import SimpleNamespace as S
         from unittest.mock import AsyncMock,Mock
@@ -1102,7 +1173,7 @@ class LimitRecoveryRuntimeTests(unittest.IsolatedAsyncioTestCase):
         node.validator.submit.assert_called_once_with('prepare_path',2,measured,[.2])
 
     async def movement(self,*,outward=False,hold_error=False,renew_delay=None,renew_ok=True,revoked=False,renew_epoch=2,
-                       start_delta=0.,start_tolerance=None,submit_delay=None,observe_submit=True,submit_error=None,cancel_at=None,hold=False):
+                       start_delta=0.,start_tolerance=None,submit_delay=None,observe_submit=True,submit_error=None,cancel_at=None,hold=False,checked_start=None):
         from types import SimpleNamespace as S
         from unittest.mock import Mock,AsyncMock
         from bindu_contracts.profile import Profile
@@ -1169,7 +1240,8 @@ class LimitRecoveryRuntimeTests(unittest.IsolatedAsyncioTestCase):
             return future
         node.pause=pause;node.submit=S(call_async=Mock(side_effect=submit))
         self.last_movement=node
-        try:await node.move(S(token=1,operation='prepare'),{'joint':.2},12.)
+        node.simulation=False
+        try:await node.move(S(token=1,operation='prepare'),{'joint':.2},12.,checked_start=checked_start)
         finally:node.release_lease.assert_awaited_once()
         return node,held,lo
 
@@ -1231,6 +1303,12 @@ class LimitRecoveryRuntimeTests(unittest.IsolatedAsyncioTestCase):
         for delta,tolerance in ((.0002,None),(.00101,.001)):
             with self.subTest(delta=delta,tolerance=tolerance),self.assertRaisesRegex(RuntimeError,'PREPARE_STATE_CHANGED'):
                 await self.movement(start_delta=delta,start_tolerance=tolerance)
+
+    async def test_collision_exit_rejects_changed_measured_or_held_start_before_submit(self):
+        for start in (-.6073604822158813,-.596094062733137):
+            with self.subTest(start=start),self.assertRaisesRegex(RuntimeError,'PREPARE_STATE_CHANGED'):
+                await self.movement(checked_start={'joint':start},start_tolerance=.001)
+            self.last_movement.submit.call_async.assert_not_called()
 
     async def test_changed_hold_or_further_outward_motion_aborts_and_releases(self):
         for options,reason in [({'hold_error':True},'HOLD_CHANGED'),({'outward':True},'MOVED_OUTWARD')]:
