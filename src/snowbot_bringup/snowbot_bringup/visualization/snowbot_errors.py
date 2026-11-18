@@ -44,6 +44,13 @@ class EndEffectorErrors:
         self.right_grip = right_tool @ self.tool_grip
         self.left_grip = np.eye(4)
         self.left_grip[:3, 3] = config['demo']['grip_offset_m']
+        self.dual=config.get('left_axial_grasp') if config.get('grasp_reference_source')=='measured_axial' else None
+        if self.dual:
+            axis=np.asarray(self.dual['axis_in_left_flange'],dtype=float)
+            tangent=np.cross(np.eye(3)[np.argmin(abs(axis))],axis)
+            tangent/=np.linalg.norm(tangent)
+            self.left_grip[:3,:3]=np.column_stack((tangent,np.cross(axis,tangent),axis))
+            self.left_grip[:3,3]=self.dual['grip_in_left_flange_m']
         self.capture = self.target = None
         self.targets = deque(maxlen=64)
         self.serial = 0
@@ -59,6 +66,9 @@ class EndEffectorErrors:
             self.targets.clear()
             left, right = self.fk(payload['feedback'])
             relative = np.linalg.inv(left) @ right
+            if self.dual:
+                if payload.get('dual_grasp_reference') is None:return
+                relative=transform(payload['dual_grasp_reference'])
             self.serial += 1
             self.capture = dict(task=task_id, stamp=stamp, mode=payload['grasp_mode'],
                                 relative=relative, serial=self.serial,
@@ -101,8 +111,24 @@ class EndEffectorErrors:
         left, right = self.fk(data['q'])
         tool = left @ self.mount
         actual_right = right @ self.right_grip
+        if self.dual:
+            from bindu_kinematics.bimanual import dual_grip_basis
+            left_world=left @ self.left_grip
+            left_tool=np.linalg.inv(self.mount) @ self.left_grip
+            home=dual_grip_basis(c['tool_grip'][:3,2],left_tool[:3,2])
+            try:
+                world=dual_grip_basis(actual_right[:3,2],left_world[:3,2])
+            except ValueError:
+                return dict(result,reason='双握轴接近平行')
+            tool[:3,:3]=world @ home.T
+            tool[:3,3]=left_world[:3,3]-tool[:3,:3] @ left_tool[:3,3]
+            result['tool_pose_fk']=tool.tolist()
         desired_right = tool @ c['tool_grip']
         coupled = pose_error(actual_right, desired_right, axial=True)
+        if self.dual:
+            cosine=lambda x,y:float(np.clip(x @ y,-1.,1.))
+            coupled[1]=math.degrees(abs(math.acos(cosine(left_world[:3,2],actual_right[:3,2]))-
+                                        math.acos(cosine(left_tool[:3,2],c['tool_grip'][:3,2]))))
         if c['mode'] == 'rigid':
             coupled[1] = angle(c['relative'][:3, :3].T @ (np.linalg.inv(left) @ right)[:3, :3])
         result.update(valid=True, reason='', capture=f"{c['task']}:{c['stamp']}:{c['serial']}", grasp_mode=c['mode'],
@@ -116,7 +142,7 @@ class EndEffectorErrors:
                 # Never apply a future target to an older feedback sample.
                 0 <= stamp-t['stamp']):
             desired_left = t['pose'] @ np.linalg.inv(self.mount)
-            result['left'] = pose_error(left @ self.left_grip, desired_left @ self.left_grip)
+            result['left'] = pose_error(left @ self.left_grip, desired_left @ self.left_grip, axial=bool(self.dual))
             desired_right = (t['pose'] @ c['tool_grip'] if c['mode'] == 'right_axial' else
                              desired_left @ c['relative'] @ self.right_grip)
             result['right'] = pose_error(actual_right, desired_right, axial=c['mode'] == 'right_axial')

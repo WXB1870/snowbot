@@ -66,6 +66,24 @@ class EndEffectorErrorTests(unittest.TestCase):
         self.assertAlmostEqual(value['coupled'][1], 0.)
         self.assertAlmostEqual(value['right'][1], 0.)
 
+    def test_dual_axial_turns_about_handle_with_stationary_left_palm(self):
+        from scipy.spatial.transform import Rotation
+        self.config.update(grasp_reference_source='measured_axial',
+            left_axial_grasp=dict(axis_in_left_flange=[0,1,0],grip_in_left_flange_m=[0,0,0]))
+        left=pose();right=pose(.5)
+        metric=errors.EndEffectorErrors(self.config,lambda q:(left,right))
+        metric.event('BIMANUAL_CAPTURED',dict(feedback={},grasp_mode='right_axial',
+            dual_grasp_reference=right.tolist()),'test',9.8)
+        target=pose();target[:3,:3]=Rotation.from_euler('y',.25).as_matrix()
+        right[:]=target @ right @ pose(roll=.5)
+        metric.event('BIMANUAL_QP_RESULT',dict(target=target.tolist(),input_stamp=9.99,
+            teleop_mode='bimanual_tool'),'test',9.99)
+        self.data['pico']['grasp_applied']='right_axial'
+        result=metric.sample(self.data,10.01)
+        np.testing.assert_allclose(result['tool_pose_fk'],target,atol=1e-12)
+        for key in ('left','right','coupled'):
+            np.testing.assert_allclose(result[key],[0.,0.],atol=1e-6)
+
     def test_rigid_recapture_retains_current_roll(self):
         self.q['roll'] = .5
         self.capture(); self.target()

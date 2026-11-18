@@ -303,6 +303,10 @@
   },
   "limit_margin": 0.15,
   "damper_gain": 6.0,
+  "left_axial_grasp": {
+    "axis_in_left_flange": [0.0, 0.0, 1.0],
+    "grip_in_left_flange_m": [0.119, 0.0085, 0.0]
+  },
   "right_axial_grasp": {
     "grip_in_right_flange_m": [
       0.119,
@@ -336,6 +340,7 @@
   "coupled_locked_joints": [],
   "measured_joint_limit_tolerance_rad": 0.03490658503988659,
   "ground_recovery": {
+    "shaft_axis_in_left_flange": [-0.0177934075724031, -0.999841684791628, -3.141942827966441e-11],
     "tool_id": "g099-curved",
     "geometry_source": "replay g099-curved shaft endpoints/radius and flange mounting; old pan box excluded",
     "ground_z_m": -0.1999982893466955,

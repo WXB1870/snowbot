@@ -368,7 +368,13 @@ def display(args, app):
             p, wxyz = flanges[config['left_frame']].get_world_pose()
             pose = np.eye(4); pose[:3, 3] = p
             pose[:3, :3] = Rotation.from_quat(np.r_[wxyz[1:], wxyz[0]]).as_matrix()
-            shovel_transform.Set(Gf.Matrix4d((pose @ mount).T.tolist()))
+            tool=pose @ mount
+            if config.get('left_axial_grasp') and config.get('grasp_reference_source')=='measured_axial':
+                error=value.get('end_effector_errors',{})
+                if not error.get('valid') or 'tool_pose_fk' not in error or not 0<=time.time()-error['stamp']<=.2:
+                    raise ValueError('双握轴反馈未就绪')
+                tool=np.asarray(error['tool_pose_fk'])
+            shovel_transform.Set(Gf.Matrix4d(tool.T.tolist()))
             UsdGeom.Imageable(shovel).GetVisibilityAttr().Set('inherited' if pico.get('load_state') == 'held' else 'invisible')
         except (ValueError, OSError, KeyError, TypeError) as exc:
             status.text = 'STALE / INVALID: '+str(exc)

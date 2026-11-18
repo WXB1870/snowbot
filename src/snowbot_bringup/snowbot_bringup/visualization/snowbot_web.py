@@ -96,7 +96,7 @@ def project_state(data, now, identity):
     return result
 
 
-def tool_display_pose(data, left_pose, mount, now):
+def tool_display_pose(data, left_pose, mount, now, *, dual=False):
     """Use measured tool feedback when available, otherwise show a FK preview.
 
     The preview uses the same geometry/mount as collision checking. It does not
@@ -114,6 +114,12 @@ def tool_display_pose(data, left_pose, mount, now):
         if physics.get('tool_present'):
             from snowbot_bringup.visualization.snowbot_errors import transform
             return transform(physics['tool_pose']), 'measured'
+    if dual:
+        fk=data.get('end_effector_errors',{})
+        if fk.get('valid') and 'tool_pose_fk' in fk and 0<=now-fk['stamp']<=.2:
+            from snowbot_bringup.visualization.snowbot_errors import transform
+            return transform(fk['tool_pose_fk']), 'preview'
+        return None, 'unavailable'
     return left_pose @ mount, 'preview'
 
 
@@ -500,7 +506,7 @@ def serve(args, read_state=None, stop=None):
                 pose_source='measured'
                 pico=value.get('pico',{})
                 left_pose=vis.data.oMf[model.getFrameId(config['left_frame'])].homogeneous
-                tool_pose,tool_source=(tool_display_pose(value,left_pose,mount,time.time())
+                tool_pose,tool_source=(tool_display_pose(value,left_pose,mount,time.time(),dual=bool(config.get('left_axial_grasp') and config.get('grasp_reference_source')=='measured_axial'))
                                        if tool_present else (None,'unconfigured'))
                 if tool_pose is not None:
                     viewer['shovel'].set_transform(tool_pose)
