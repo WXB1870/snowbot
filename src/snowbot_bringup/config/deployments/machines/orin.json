@@ -3,6 +3,7 @@
   "ethercat_interface": "enP5p5s0",
   "position_control_fifo": true,
   "arguments": {
+    "base_config": "package://snowbot_bringup/config/robots/snowbot/snowbot_base_orin.json",
     "execution_mode": "impedance",
     "host": "127.0.0.1",
     "port": 8014,
