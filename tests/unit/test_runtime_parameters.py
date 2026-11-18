@@ -81,6 +81,8 @@ class RuntimeParameterTests(unittest.TestCase):
         base=package_share('snowbot_bringup')/'config/robots/snowbot'
         for name in ('bimanual_snowbot_real.json',):
             original=load_tool_config(base/name)
+            self.assertEqual(original['vr_ground_limit']['max_penetration_m'], -.1)
+            self.assertNotIn('max_penetration_m',json.loads((base/name).read_text())['vr_ground_limit'])
             effective=apply_tool_timing(original,load_parameters())
             self.assertEqual(effective['input_max_age'], 1.)
             for key in ('feedback_max_age','command_max_age',
@@ -137,9 +139,11 @@ class RuntimeParameterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             parameters=Path(tmp)/'parameters.json';tool=Path(tmp)/'tool.json'
             parameters.write_text(json.dumps({'solver':{'timeout_s':.1,'worker_timeout_s':.4}}))
-            tool.write_text(json.dumps({'input_max_age':9.,'command_max_age':9.}))
+            tool.write_text(json.dumps({'input_max_age':9.,'command_max_age':9.,
+                                       'vr_ground_limit':{'max_penetration_m':-.1,'points_in_tool_m':[[0.,0.,0.]]}}))
+            selected = {'parameters_config':str(parameters), 'vr_min_ground_clearance_m':0.}
             node=S(get_parameter=lambda name:S(value=str(tool)),
-                   declare_parameter=lambda *a,**kw:S(value=str(parameters)))
+                   declare_parameter=lambda name,*a,**kw:S(value=selected[name]))
             modules={'rcl_interfaces':S(),'rcl_interfaces.msg':S(ParameterDescriptor=lambda **kw:kw)}
             with patch.dict('sys.modules',modules):
                 exec(compile(ast.Module(body=init.body[start:start+2],type_ignores=[]),str(base_source),'exec'),
@@ -148,6 +152,8 @@ class RuntimeParameterTests(unittest.TestCase):
             self.assertEqual(node.cfg['solve_timeout_us'],100000)
             self.assertEqual(node.cfg['worker_timeout'],.4)
             self.assertEqual(node.runtime_parameters['solver']['timeout_s'],.1)
+            self.assertEqual(node.cfg['vr_ground_limit']['max_penetration_m'],0.)
+            self.assertEqual(node.cfg['vr_ground_limit']['points_in_tool_m'],[[0.,0.,0.]])
 
     def test_primary_and_example_configurations_resolve_without_duplicate_tool_files(self):
         from bindu_contracts.resources import package_share, resource_file

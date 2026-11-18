@@ -40,6 +40,14 @@ def assemble(context):
     robot = RobotSetup.load(selection, overrides=overrides)
     tool_settings=json.loads(robot.tool_config.read_text())
     position_contract=position_contract_for(tool_settings)
+    clearance = value('vr_min_ground_clearance_m')
+    ground_parameters = {}
+    if clearance:
+        from bindu_contracts.teleoperation import apply_vr_ground_clearance
+        if not position_contract or value('tool_input_source') != 'vr':
+            raise ValueError('VR_GROUND_CLEARANCE_REQUIRES_VR')
+        selected = apply_vr_ground_clearance(tool_settings, clearance)
+        ground_parameters['vr_min_ground_clearance_m'] = -selected['vr_ground_limit']['max_penetration_m']
     if value('gripper_config') and not position_contract:
         raise ValueError('GRIPPER_REQUIRES_POSITION_CONTRACT')
     if position_contract and (robot.robot_id!='snowbot' or single_enabled):
@@ -122,7 +130,7 @@ def assemble(context):
                           output='screen', parameters=[{**common, **model,
                               'teleop_config': str(robot.single_arm[side]), 'require_mode_selection': True,'require_recording':recorder_enabled}]))
     nodes.append(Node(package='snowbot_teleop' if position_contract else 'bindu_runtime', executable='teleop_tool', namespace=ns,
-                      output='screen', parameters=[{**common, **model, **tool,'require_recording':recorder_enabled,
+                      output='screen', parameters=[{**common, **model, **tool, **ground_parameters, 'require_recording':recorder_enabled,
                           'simulation_demo':pico_demo,
                           'position_contract':position_contract,
                           **({'parameters_config':value('parameters_config')} if position_contract else {}),
@@ -139,7 +147,7 @@ def assemble(context):
     vr['controller_fps'] = input_settings['controller_fps']
     if pico:
         nodes.append(Node(package='snowbot_teleop',executable='pico_control',namespace=ns,output='screen',
-            parameters=[{**common,**model,'parameters_config':value('parameters_config'),'tool_config':str(robot.tool_config),
+            parameters=[{**common,**model,**ground_parameters,'parameters_config':value('parameters_config'),'tool_config':str(robot.tool_config),
                          'pico_config':pico_config,'device_backend':backend,'recording_enabled':recorder_enabled,
                          'position_contract':position_contract,
                          'execution_mode':execution_mode,

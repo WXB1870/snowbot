@@ -237,8 +237,22 @@ def run_session(args, manifest):
             # Keep CLI overrides next to file provenance; the selected site may
             # differ from the values actually passed to the control processes.
             manifest['effective_arguments'] = dict(args.deployment)
+            if args.deployment.get('tool_input_source') == 'vr':
+                from bindu_contracts.teleoperation import load_tool_config, vr_ground_clearance_m
+                clearance = args.deployment.get('vr_min_ground_clearance_m')
+                if clearance is not None:
+                    manifest['vr_ground_limit'] = dict(min_clearance_m=vr_ground_clearance_m(clearance),
+                                                       path=snapshot['sources']['deployment']['path'])
+                else:
+                    ground = load_tool_config(robot.tool_config).get('vr_ground_limit')
+                    if ground is not None:
+                        manifest['vr_ground_limit'] = dict(min_clearance_m=-ground['max_penetration_m'],
+                            path=ground.get('clearance_config', str(robot.tool_config)))
             (args.output/'session.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2))
             print(f"配置：{args.config}，sha256={snapshot['sha256']}，写入={args.deployment.get('command_enabled','false')}", flush=True)
+            if 'vr_ground_limit' in manifest:
+                limit = manifest['vr_ground_limit']
+                print(f"VR 最小目标离地间隙 {limit['min_clearance_m']:g} m，配置 {limit['path']}", flush=True)
             build=manifest.get('installed_build')
             revisions=build['record'].get('source_revisions',{}) if build else {}
             print('安装版本：'+(', '.join(name+'='+str(value.get('commit')) for name,value in revisions.items())

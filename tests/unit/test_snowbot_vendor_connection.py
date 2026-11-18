@@ -329,6 +329,28 @@ int main(){for(bool left:{false,true}){
 
 
 class DeploymentEntryTests(unittest.TestCase):
+    def test_ground_clearance_stays_with_the_site_on_rebuild(self):
+        from tools.deployment import deploy
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            upper = workspace/'upper'
+            upper.mkdir()
+            (upper/'deployment.json').write_text('{}')
+            site_path = upper/'site.json'
+            site_path.write_text('{"arguments": {}}')
+            key = 'vr_min_ground_clearance_m'
+            machine = {'arguments': {}, 'ethercat_interface': 'fixture'}
+            deploy.configure_machine(workspace, 'orin', machine)
+            site = json.loads(site_path.read_text())
+            self.assertEqual(site['arguments'][key], .1)
+            site['arguments'][key] = 0
+            site_path.write_text(json.dumps(site))
+            deploy.configure_machine(workspace, 'orin', machine)
+            self.assertEqual(json.loads(site_path.read_text())['arguments'][key], 0)
+            machine['arguments'][key] = .05
+            deploy.configure_machine(workspace, 'orin', machine)
+            self.assertEqual(json.loads(site_path.read_text())['arguments'][key], .05)
+
     def test_orin_profile_generates_versioned_site_and_vendor_defaults(self):
         from tools.deployment import deploy
         with tempfile.TemporaryDirectory() as tmp:

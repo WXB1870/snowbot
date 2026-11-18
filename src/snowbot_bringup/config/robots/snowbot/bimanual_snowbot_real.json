@@ -37,7 +37,7 @@
   "position_scale": 1.0,
   "vr_tool_mapping": "hand_line_midpoint",
   "vr_ground_limit": {
-    "max_penetration_m": -0.1,
+    "clearance_config": "package://snowbot_bringup/config/deployments/snowbot_vr_real.json",
     "tool_id": "g099-curved",
     "geometry_source": "116 final pan mesh convex hull with waist-010s-final flange mounting",
     "model_sha256": "3cd8378573b86e518b364373aef460791d56e17c9b7bd00d3385012e41a29f73",

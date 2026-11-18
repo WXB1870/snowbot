@@ -156,6 +156,18 @@ def parameters_for(owner, group):
     return selected[group] if isinstance(selected, dict) else load_parameters()[group]
 
 
+def apply_deployment_ground_clearance(node, config):
+    ground = config.get('vr_ground_limit')
+    if ground is None:
+        return config
+    from bindu_contracts.teleoperation import apply_vr_ground_clearance
+    from rcl_interfaces.msg import ParameterDescriptor
+    default = -float(ground['max_penetration_m'])
+    clearance = node.declare_parameter('vr_min_ground_clearance_m', default,
+                                       descriptor=ParameterDescriptor(read_only=True)).value
+    return config if clearance == default else apply_vr_ground_clearance(config, clearance)
+
+
 def apply_tool_timing(config, parameters):
     """Apply the selected site timing before constructing sessions and workers."""
     from bindu_contracts.teleoperation import tool_with_timing

@@ -13,6 +13,7 @@
     "vendor_namespace": "/",
     "side": "left",
     "tool_input_source": "vr",
+    "vr_min_ground_clearance_m": 0.1,
     "vr_enabled": true,
     "host": "127.0.0.1",
     "port": 8012,

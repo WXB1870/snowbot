@@ -57,11 +57,17 @@ def configure_machine(workspace, name, config):
     profile.write_text(json.dumps(data, indent=2)+'\n')
     site = json.loads((MACHINES.parent/'snowbot_vr_real.json').read_text())
     arguments = site['arguments']
+    site_path = workspace/'upper/site.json'
+    clearance_key = 'vr_min_ground_clearance_m'
+    if site_path.is_file():
+        previous = json.loads(site_path.read_text())['arguments']
+        if clearance_key in previous:
+            arguments[clearance_key] = previous[clearance_key]
     arguments.update(config['arguments'])
     for key in ('cert_file', 'key_file'):
         if arguments[key]:
             arguments[key] = str(Path(arguments[key]).expanduser())
-    (workspace/'upper/site.json').write_text(json.dumps(site, indent=2)+'\n')
+    site_path.write_text(json.dumps(site, indent=2)+'\n')
     parameters = (ASSETS/'target_stream.yaml').read_text().rstrip()+'\n'
     parameters += '    ethercat_interface: '+json.dumps(config['ethercat_interface'])+'\n'
     if config.get('position_control_fifo'):

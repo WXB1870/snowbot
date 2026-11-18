@@ -12,7 +12,7 @@ def generate_launch_description():
     share = Path(get_package_share_directory('snowbot_bringup'))
     defaults = {'runtime_mode': 'simulation', 'robot_config': str(share/'config/examples/snowbot/robot_snowbot.json'),
                 'namespace': 'bindu_teleop', 'run_id': uuid.uuid4().hex,
-                'device_backend': '', 'side': 'left', 'tool_input_source': 'tool_pose',
+                'device_backend': '', 'side': 'left', 'tool_input_source': 'tool_pose', 'vr_min_ground_clearance_m': '',
                 'output': '/tmp/bindu-runs', 'recording_mode': 'compact',
                 'description_enabled': 'false', 'tool_display_enabled': 'true',
                 'pico_enabled': 'false', 'pico_simulation_demo': 'false', 'pico_config': str(share/'config/examples/snowbot/pico_snowbot_sim.json'),

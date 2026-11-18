@@ -71,7 +71,7 @@ class PicoNode(RuntimeNode):
         self.declare_parameter('gripper_config','',descriptor=ParameterDescriptor(read_only=True))
         self.declare_parameter('base_config','',descriptor=ParameterDescriptor(read_only=True))
         self.declare_parameter('command_enabled',False,descriptor=ParameterDescriptor(read_only=True))
-        from snowbot_hardware.parameters import load_parameters, apply_tool_timing, load_mode_config
+        from snowbot_hardware.parameters import apply_deployment_ground_clearance, load_parameters, apply_tool_timing, load_mode_config
         self.runtime_parameters=load_parameters(self.declare_parameter('parameters_config','',descriptor=ParameterDescriptor(read_only=True)).value or None)
         self.base = None
         if self.get_parameter('base_config').value:
@@ -92,6 +92,7 @@ class PicoNode(RuntimeNode):
             raise ValueError('PICO_ACTUATOR_BACKEND_UNAVAILABLE:'+self.backend)
         self.tool_cfg=load_tool_config(self.get_parameter('tool_config').value)
         if self.position_contract:
+            self.tool_cfg = apply_deployment_ground_clearance(self, self.tool_cfg)
             self.tool_cfg=apply_tool_timing(self.tool_cfg,self.runtime_parameters)
         self.automatic_close_grippers=self.cfg.get('automatic_close_grippers',False)
         if type(self.automatic_close_grippers) is not bool or (self.automatic_close_grippers and not self.position_contract):

@@ -606,6 +606,8 @@ from snowbot_bringup.simulation import scene,physics,kinematic_scene
             self.assertEqual(record['failed_phase'],'starting_processes')
             self.assertEqual(record['error']['message'],'component initialization')
             self.assertEqual(record['effective_arguments']['command_enabled'],'true')
+            self.assertEqual(record['vr_ground_limit'], {'min_clearance_m':.1, 'path':str(recipe.resolve())})
+            self.assertIn('vr_min_ground_clearance_m:=0.1', start.call_args.args[0])
         self.assertEqual(recipe.read_bytes(),before)
 
     def test_write_enable_rejects_simulation_physics_and_load_declaration(self):
