@@ -763,22 +763,30 @@ class PicoNode(RuntimeNode):
 
     async def plan_compact_flip(self,intent,feedback):
         from concurrent.futures import ProcessPoolExecutor
+        from concurrent.futures.process import BrokenProcessPool
         from multiprocessing import get_context
         from snowbot_teleop.compact_flip import plan_flip
         from snowbot_teleop.replay import Replay
 
         if self.flip_pool is None:
             self.flip_pool=ProcessPoolExecutor(max_workers=1,mp_context=get_context('spawn'))
-        future=self.flip_pool.submit(plan_flip,self.flip_settings,self.tool_cfg,self.profile,feedback,self.names)
+        pool=self.flip_pool
+        future=None
         try:
+            future=pool.submit(plan_flip,self.flip_settings,self.tool_cfg,self.profile,feedback,self.names)
             deadline=time.monotonic()+parameters_for(self,'pico')['validation_worker_timeout_s']
             while not future.done():
                 self.current(intent)
                 if time.monotonic()>=deadline:raise RuntimeError('FLIP_PLANNER_TIMEOUT')
                 await self.pause()
             result=future.result()
+        except BrokenProcessPool:
+            # Rebuild lazily on a new X press after the operator sees the rejection.
+            self.flip_pool=None
+            pool.shutdown(wait=False,cancel_futures=True)
+            raise
         finally:
-            if not future.done():future.cancel()
+            if future is not None and not future.done():future.cancel()
         prepare,flip=(Replay(tuple(times),tuple(map(tuple,points)),self.names,'g099-curved','',1.)
                       for times,points in result)
         times=tuple(flip.duration-t for t in reversed(flip.times))

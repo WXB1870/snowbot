@@ -67,6 +67,56 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rig.core.reason,'PICO_Y_STOP')
         self.assertEqual(rig.core.flip_step,0)
 
+    async def test_compact_flip_broken_pool_waits_for_new_x_and_replans_from_feedback(self):
+        from concurrent.futures import Future
+        from concurrent.futures.process import BrokenProcessPool
+        from types import SimpleNamespace as S
+        from unittest.mock import AsyncMock, Mock, patch
+
+        for failure_point in ('submit','result'):
+            with self.subTest(failure_point=failure_point):
+                rig=Rig(guided=True,dual=True)
+                rig.core.teleop_mode='bimanual_tool';rig.core.flip_enabled=True
+                node=self.production('perform','plan_compact_flip')
+                node.control=rig.core;node.now=lambda:rig.now;node.feedback=lambda:rig.core.feedback
+                node.current=Mock();node.event=Mock();node.move=AsyncMock()
+                node.handoff_complete=True;node.simulation=True;node.execution_mode='position'
+                node.stop_request=node.tool_request=node.lease=None
+                node.state=S(instance_id='executor',lease_epoch=2)
+                node.reading=Mock(return_value=(node.state,{'joint':0.}))
+                node.flip_settings='fixture';node.tool_cfg={};node.profile=object();node.names=('joint',)
+                node.runtime_parameters={'pico':{'validation_worker_timeout_s':30.}}
+                broken=Mock()
+                error=BrokenProcessPool('planner child exited')
+                if failure_point=='submit':
+                    broken.submit.side_effect=error
+                else:
+                    result=Future();result.set_exception(error)
+                    broken.submit.return_value=result
+                node.flip_pool=broken;node.flip_paths=None
+                fresh=Mock()
+                result=Future();result.set_result((([0.,1.],[[.1],[.2]]),([0.,1.],[[.2],[.3]])))
+                fresh.submit.return_value=result
+                with patch('concurrent.futures.ProcessPoolExecutor',return_value=fresh) as create_pool:
+                    rig.buttons[0]=1
+                    await node.perform(rig.step()[0])
+                    self.assertIsNone(node.flip_pool)
+                    self.assertIsNone(node.flip_paths)
+                    self.assertEqual(rig.core.phase,'standby')
+                    self.assertEqual(rig.core.snapshot()['operator_guide']['step'],'flip_planner_failed')
+                    node.move.assert_not_awaited()
+                    broken.shutdown.assert_called_once_with(wait=False,cancel_futures=True)
+                    self.assertEqual(rig.step(),[])
+                    rig.buttons[0]=0
+                    self.assertEqual(rig.step(),[])
+                    create_pool.assert_not_called()
+                    node.reading.return_value=(node.state,{'joint':.1})
+                    await node.perform(rig.click(0,0)[0])
+                    create_pool.assert_called_once()
+                    self.assertEqual(fresh.submit.call_args.args[-2],{'joint':.1})
+                    node.move.assert_awaited_once()
+                    self.assertEqual(rig.core.phase,'flip_wait')
+
     def test_ground_lift_requires_relative_fault_long_x_and_released_controls(self):
         r=Rig(load='held',guided=True,dual=True);r.core.teleop_mode='bimanual_tool'
         r.core.ground_recovery_enabled=True

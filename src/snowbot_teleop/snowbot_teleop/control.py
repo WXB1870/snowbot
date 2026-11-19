@@ -778,6 +778,8 @@ def loading_guide(view, modes):
         detail='再按 X 翻铲' if view['flip_step']==1 else '再按 X 回到原铲姿'
         return dict(title=title,detail=detail+'；也可重新握合接管',key='X',step='flip_wait')
     if view['phase']=='standby' and view['reason'].startswith('FLIP_PRECHECK:'):
+        if view['reason'].startswith('FLIP_PRECHECK:BrokenProcessPool:'):
+            return dict(title='翻铲规划进程异常退出',detail='确认停稳后松开 X，再按 X 重新规划',key='X',step='flip_planner_failed')
         return dict(title='当前姿态不能衔接翻铲',detail='重新握合调整铲姿，再松握按 X',key='握',step='flip_rejected')
     if view.get('phase')=='locked' and view.get('reason','').startswith('RECOVERY_BLOCKED:'):
         return dict(title='恢复仍被阻止',detail=view['reason'].split(':',1)[1]+'；条件解除后重新按右手 B',key='B',step='recovery_blocked')
