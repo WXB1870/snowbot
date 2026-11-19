@@ -24,6 +24,7 @@
     0.0,
     0.0175
   ],
+  "preparation_tilt_deg": 8.0,
   "reference_joint_names": ["body_joint_1", "body_joint_2", "arm_l_joint_1", "arm_l_joint_2", "arm_l_joint_3", "arm_l_joint_4", "arm_l_joint_5", "arm_l_joint_6", "arm_l_joint_7", "arm_r_joint_1", "arm_r_joint_2", "arm_r_joint_3", "arm_r_joint_4", "arm_r_joint_5", "arm_r_joint_6", "arm_r_joint_7"],
   "dump_seconds": 4.23,
   "dump_reference_rad": [
@@ -75,11 +76,17 @@
       ]
     }
   },
-  "shaft_contacts": {
-    "arm_r_link_7": {"grip": "right", "center_m": -0.34, "half_length_m": 0.15},
-    "arm_r_link_8": {"grip": "right", "center_m": -0.34, "half_length_m": 0.15}
-  },
-  "shaft_contact_endpoint_tolerance_m": 0.1,
+  "shaft_contacts": {},
+  "shaft_collision_links": [
+    "car_base_link",
+    "car_wheel_fr_link",
+    "car_wheel_fl_link",
+    "car_wheel_br_link",
+    "car_wheel_bl_link",
+    "car_lidar_link",
+    "car_camera_link",
+    "car_radar_link"
+  ],
   "geometry_kind": "shovel",
   "left_grip_in_tool_m": [
     -0.3398535111647883,

@@ -79,8 +79,6 @@ def plan_flip(settings_path, config, profile, measured, names):
     if np.any(start < lower) or np.any(start > upper):
         raise ValueError('FLIP_START_JOINT_LIMIT')
     initial, grasp_point, grasp_axis, _ = state(start)
-    right_center = (grasp_point - recipe['shaft_reference_in_tool_m']) @ recipe['shaft_axis_in_tool']
-    check.set_contact_centers({link: right_center for link in recipe['shaft_contacts']})
 
     def height(tool):
         return min(points @ tool[2, :3] + tool[2, 3])
@@ -141,6 +139,17 @@ def plan_flip(settings_path, config, profile, measured, names):
     references[:, indices] = recipe['dump_reference_rad']
     targets = [state(reference)[0] for reference in references]
     ready = targets[0]
+    ready_tilt = np.arccos(np.clip(ready[2, 2], -1., 1.))
+    target_tilt = min(np.deg2rad(recipe['preparation_tilt_deg']),
+                      np.arccos(np.clip(initial[2, 2], -1., 1.)))
+    if ready_tilt > target_tilt:
+        # Level around the pan center, then blend back into the recorded dump.
+        axis = np.cross(ready[:3, 2], [0., 0., 1.])
+        correction = axis * ((ready_tilt - target_tilt) / np.linalg.norm(axis))
+        for fraction, target in zip(np.linspace(0., 1., len(targets)), targets):
+            rotation = target[:3, :3].copy()
+            target[:3, :3] = Rotation.from_rotvec(max(0., 1. - 2. * fraction)**2 * correction).as_matrix() @ rotation
+            target[:3, 3] += (rotation - target[:3, :3]) @ center[:3]
     orientations = Slerp([0., 1.], Rotation.from_matrix([initial[:3, :3], ready[:3, :3]]))
     start_center, ready_center = (initial @ center)[:3], (ready @ center)[:3]
     preparation = [start]
