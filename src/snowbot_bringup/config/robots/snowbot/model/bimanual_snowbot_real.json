@@ -36,6 +36,8 @@
   "pico_grasp_resume_seconds": 0.08,
   "position_scale": 1.0,
   "vr_tool_mapping": "hand_line_midpoint",
+  "vr_shaft_axis_in_tool": [0.067054688446, -0.996161560707, 0.056265564303],
+  "tool_tracking_point_in_tool_m": [-0.780986945795, 0.0, 0.930743998367],
   "vr_ground_limit": {
     "clearance_config": "package://snowbot_bringup/config/deployments/snowbot_vr_real.json",
     "tool_id": "g099-curved",
