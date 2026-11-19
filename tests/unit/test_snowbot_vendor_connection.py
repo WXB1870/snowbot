@@ -374,7 +374,7 @@ class DeploymentEntryTests(unittest.TestCase):
             common['/servo_node']['ros__parameters'].update(
                 ethercat_interface='enP5p3s0', position_control_fifo=True)
             self.assertEqual(yaml.safe_load((workspace/'vendor-position.yaml').read_text()), common)
-            self.assertEqual(args['vr_min_ground_clearance_m'], 0.0)
+            self.assertEqual(args['vr_min_ground_clearance_m'], -0.1)
 
     def test_managed_vr_uses_source_value_for_preflight_and_next_launch(self):
         from snowbot_hardware.parameters import apply_tool_timing, load_parameters
@@ -414,7 +414,7 @@ class DeploymentEntryTests(unittest.TestCase):
                 profile.write_text(json.dumps(machine))
                 name, machine = deploy.machine_config(workspace)
                 deploy.start_vr(Path('/paired'), workspace, name, machine, '--run-id', 'fixture')
-            self.assertEqual([record[1]['vr_min_ground_clearance_m'] for record in records], [0, -0.02])
+            self.assertEqual([record[1]['vr_min_ground_clearance_m'] for record in records], [-0.1, -0.02])
             self.assertEqual([record[1]['trajectory_max_velocity'] for record in records], [1.0, 0.8])
             self.assertEqual([record[3:] for record in records], [(0.5, 1.0), (0.35, 0.7)])
             self.assertEqual(records[-1][0], workspace/'runs/vr/fixture/site.json')

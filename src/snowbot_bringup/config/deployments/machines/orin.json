@@ -24,7 +24,7 @@
   "arguments": {
     "base_config": "package://snowbot_bringup/config/robots/snowbot/devices/snowbot_base_orin.json",
     "execution_mode": "impedance",
-    "vr_min_ground_clearance_m": 0.0,
+    "vr_min_ground_clearance_m": -0.1,
     "trajectory_max_velocity": 1.0,
     "trajectory_max_acceleration": 4.5,
     "trajectory_max_jerk": 259.2,
