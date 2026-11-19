@@ -487,6 +487,40 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(node.tool_request)
         self.assertEqual(node.tool_recover_client.call_async.call_args.args[0].epoch,0)
 
+    async def test_b_recovers_gripper_stop_with_confirmed_idle_arm_feedback(self):
+        from types import SimpleNamespace as S
+        from unittest.mock import Mock,AsyncMock
+        from bindu_runtime.stop_evidence import stop_feedback_matches
+        node=self.production('recover')
+        node.recover.__func__.__globals__['stop_feedback_matches']=stop_feedback_matches
+        node.current=Mock();node.lease=node.tool_request=node.tool_goal=None
+        node.profile=S(digest='profile',feedback_tolerances={});node.simulation=True;node.now=lambda:10.
+        node.tool_cfg={'feedback_max_age':.2};node.names=('joint',)
+        state=S(instance_id='executor',lease_epoch=0,lease_active=False,profile_hash='profile',
+                simulated=True,state='IDLE',stop_failures=[],code='OK',
+                feedback_stamp=9.99,reference=S(name=[]),joints=S(name=['joint'],velocity=[0.]))
+        node.reading=Mock(return_value=(state,{'joint':0.}))
+        barrier=dict(instance_id='executor',epoch=0,lease_active=False,requested=9.8,failed=False)
+        node.stop_request=None;node.confirmed_stop=barrier
+        node.position_ops=S(recover=AsyncMock())
+        node.control=S(update_feedback=Mock(),rest=lambda _:True);node.feedback=Mock()
+        await node.recover(S(token=1))
+        node.position_ops.recover.assert_awaited_once()
+        node.tool_recover_client.call_async.assert_called_once()
+        for change in ({'instance_id':'other'},{'lease_epoch':1},{'feedback_stamp':9.7},
+                       {'lease_active':True},{'stop_failures':['vendor_hold']},{'code':'EMERGENCY_STOP'}):
+            with self.subTest(change=change):
+                node.reading.return_value=(S(**(vars(state)|change)),{'joint':0.})
+                with self.assertRaisesRegex(RuntimeError,'STOP_NOT_CONFIRMED'):
+                    await node.recover(S(token=2))
+        node.reading.return_value=(state,{'joint':0.})
+        node.stop_request=dict(barrier,failed=True)
+        with self.assertRaisesRegex(RuntimeError,'STOP_NOT_CONFIRMED'):await node.recover(S(token=3))
+        node.stop_request=None;node.confirmed_stop=None
+        with self.assertRaisesRegex(RuntimeError,'STOP_NOT_CONFIRMED'):await node.recover(S(token=4))
+        node.position_ops.recover.assert_awaited_once()
+        node.tool_recover_client.call_async.assert_called_once()
+
     async def test_b_restarts_failed_validator_only_and_discards_its_old_results(self):
         from types import SimpleNamespace as S
         from unittest.mock import Mock,AsyncMock

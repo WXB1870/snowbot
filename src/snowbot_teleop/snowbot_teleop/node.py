@@ -1315,6 +1315,9 @@ class PicoNode(RuntimeNode):
         if uncertain_tool and request is not None:
             request=dict(request,epoch=scope[1])
         feedback_fault=s.state=='FAILED' and s.code=='DEVICE_FEEDBACK_ERROR'
+        # An independent gripper stop can leave the arm executor in its initial IDLE state.
+        confirmed_idle=(s.state=='IDLE' and s.code=='OK' and self.position_ops is not None and
+                        scope is None and pending is None and request is not None and not request['failed'])
         if request is not None:
             matches=not request['lease_active'] and stop_feedback_matches(s,instance_id=request['instance_id'],epoch=request['epoch'],
                 lease_active=False,profile_hash=self.profile.digest,
@@ -1327,6 +1330,7 @@ class PicoNode(RuntimeNode):
         # Only a completed stop can recover a transient feedback failure. A
         # fresh idle display alone cannot authorize FAILED or erase a barrier.
         if (not matches or s.state not in ('READY','CANCELED','SUCCEEDED') and
+                not confirmed_idle and
                 not (feedback_fault and request is not None and not request['failed'] and pending is None)):
             raise RuntimeError('PICO_RECOVERY_STOP_NOT_CONFIRMED:'+s.code)
         hold=None
@@ -1637,8 +1641,9 @@ class PicoNode(RuntimeNode):
                     'right_axial' if self.control.continuous_axial or self.control.virtual else 'rigid')
             if feedback.healthy and self.prepare_positions is not None:
                 measured=view['model_joints']
+                tolerance=float(self.tool_cfg.get('measured_joint_limit_tolerance_rad',0.))
                 view['measured_limit_joints']=[n for n in self.names
-                    if n in measured and not self.profile.limits[n][0]<=measured[n]<=self.profile.limits[n][1]]
+                    if n in measured and not self.profile.limits[n][0]-tolerance<=measured[n]<=self.profile.limits[n][1]+tolerance]
                 if view['measured_limit_joints']:
                     from snowbot_teleop.control import loading_guide
                     view['operator_guide']=loading_guide(view,feedback.modes)
