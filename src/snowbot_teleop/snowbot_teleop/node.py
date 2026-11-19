@@ -189,6 +189,7 @@ class PicoNode(RuntimeNode):
             from bindu_contracts.resources import resource_file
             self.flip_settings=str(resource_file(self.cfg['compact_flip']))
             self.control.flip_enabled=True
+            self.control.early_flip_prepare=self.execution_mode=='impedance'
         recovery=self.cfg.get('prepare_collision_recovery')
         if recovery is not None:
             if not self.position_contract:
@@ -647,8 +648,8 @@ class PicoNode(RuntimeNode):
             self.stop_unconfirmed(request,type(exc).__name__+':'+str(exc))
         if self.lease is ownership:self.lease=None
 
-    async def prepare_hold_reference(self,intent,*,lease=None,previous=None,allow_feedback_fault=False):
-        """Authenticate the stopped PAUSE again after every ownership transition."""
+    async def prepare_hold_reference(self,intent,*,lease=None,previous=None,allow_feedback_fault=False,require_rest=True):
+        """Authenticate the PAUSE identity, normally with measured rest."""
         self.current(intent)
         if not self.prepare_hold_client or self.stop_request is not None:
             raise RuntimeError('PREPARE_LIMIT_RECOVERY_HOLD_REQUIRED')
@@ -668,7 +669,8 @@ class PicoNode(RuntimeNode):
                     not 0<=self.now()-data['stamp']<=self.tool_cfg['feedback_max_age'] or
                     set(data['positions'])!=set(self.names) or
                     any(type(data[k]) is not int or data[k]<=0 for k in ('boot_id','session','sequence')) or
-                    not joints_at_rest(s.joints,self.names,parameters_for(self,'execution')['held_reference_velocity_tolerance_rad_s'])):
+                    (require_rest and not joints_at_rest(s.joints,self.names,
+                        parameters_for(self,'execution')['held_reference_velocity_tolerance_rad_s']))):
                 raise ValueError('identity')
             if previous is not None and any(data[k]!=previous[k] for k in
                     ('instance_id','profile_hash','boot_id','session','sequence','positions')):
@@ -678,6 +680,17 @@ class PicoNode(RuntimeNode):
         except (KeyError,TypeError,ValueError) as exc:
             raise RuntimeError('PREPARE_LIMIT_RECOVERY_HOLD_CHANGED') from exc
         return data
+
+    async def wait_flip_start(self,intent):
+        self.current(intent)
+        self.control.reason='FLIP_WAIT_REST'
+        deadline=time.monotonic()+self.profile.stop_timeout
+        tolerance=parameters_for(self,'execution')['held_reference_velocity_tolerance_rad_s']
+        while not (self.feedback().stopped and joints_at_rest(self.state.joints,self.names,tolerance)):
+            if time.monotonic()>=deadline:
+                raise RuntimeError('FLIP_START_NOT_SETTLED')
+            await self.pause()
+            self.current(intent)
 
 
     async def prepare_primitive(self, intent):
@@ -828,7 +841,8 @@ class PicoNode(RuntimeNode):
             plan['next_monitor']=now+.1
         return not self.validator.busy
 
-    async def move(self,intent,targets,duration,*,fit_duration=False,limit_exit=False,replay=None,checked_start=None):
+    async def move(self,intent,targets,duration,*,fit_duration=False,limit_exit=False,replay=None,checked_start=None,
+                   flip_start=None):
         self.current(intent)
         if not self.feedback().stopped:raise RuntimeError('PICO_MOTION_REQUIRES_STOP')
         arrival_tolerance=(self.prepare_position_tolerance if intent.operation=='prepare'
@@ -914,6 +928,15 @@ class PicoNode(RuntimeNode):
                 if nominal_arrival:
                     held=await self.prepare_hold_reference(intent,lease=lease,previous=self.primitive_nominal_hold)
                     anchor=held['positions']
+                    if flip_start is not None:
+                        s,q=self.reading()
+                        revision=s.revision
+                        if any(abs(q[n]-anchor[n])>follow_limits[n] for n in self.names):
+                            raise RuntimeError('REPLAY_TRACKING_ERROR')
+                        # CAD validation also assumes the other model joints stayed fixed.
+                        tolerance=self.profile.feedback_tolerances['joint_position']
+                        if any(abs(q[n]-flip_start[n])>tolerance for n in flip_start.keys()-self.names):
+                            raise RuntimeError('PREPARE_STATE_CHANGED')
                 tolerance=(self.profile.feedback_tolerances['joint_position']
                            if intent.operation in FLIP_STAGES and not nominal_arrival else .01)
                 if tuple(self.names)!=replay.names or max(abs(anchor[n]-x) for n,x in zip(self.names,replay.points[0]))>tolerance:
@@ -1392,6 +1415,7 @@ class PicoNode(RuntimeNode):
             if intent.operation not in FLIP_STAGES[1:]:
                 self.flip_paths=None
             if intent.operation in FLIP_STAGES:
+                early_flip=intent.operation==FLIP_STAGES[0] and self.control.early_flip_prepare
                 state,measured=self.reading()
                 identity=(state.instance_id,state.lease_epoch)
                 if intent.operation==FLIP_STAGES[0]:
@@ -1400,21 +1424,27 @@ class PicoNode(RuntimeNode):
                     raise RuntimeError('FLIP_EXECUTION_CHANGED')
                 if self.execution_mode=='impedance':
                     from snowbot_teleop.replay import replay_follow_limits
-                    self.primitive_nominal_hold=await self.prepare_hold_reference(intent)
+                    self.primitive_nominal_hold=await self.prepare_hold_reference(intent,require_rest=not early_flip)
                     anchor=self.primitive_nominal_hold['positions']
-                    limits=replay_follow_limits(self.tool_cfg,'impedance')
-                    if any(abs(measured[name]-anchor[name])>limits[name] for name in self.names):
-                        raise RuntimeError('REPLAY_TRACKING_ERROR')
+                    if not early_flip:
+                        limits=replay_follow_limits(self.tool_cfg,'impedance')
+                        if any(abs(measured[name]-anchor[name])>limits[name] for name in self.names):
+                            raise RuntimeError('REPLAY_TRACKING_ERROR')
                     measured=measured | anchor
                 if intent.operation==FLIP_STAGES[0]:
+                    if early_flip:self.control.reason='FLIP_PLANNING'
                     await self.plan_compact_flip(intent,measured)
+                flip_start=measured if early_flip else None
+                if early_flip:
+                    await self.wait_flip_start(intent)
+                    self.control.reason='FLIP_PREPARE'
                 self.current(intent)
                 state,_=self.reading()
                 if self.flip_identity!=(state.instance_id,state.lease_epoch):
                     raise RuntimeError('FLIP_EXECUTION_CHANGED')
                 plan=self.flip_paths[intent.operation]
                 read_only=False
-                await self.move(intent,dict(zip(plan.names,plan.points[-1])),plan.duration,replay=plan)
+                await self.move(intent,dict(zip(plan.names,plan.points[-1])),plan.duration,replay=plan,flip_start=flip_start)
                 self.flip_identity=(self.state.instance_id,self.state.lease_epoch)
                 if intent.operation==FLIP_STAGES[2]:self.flip_paths=None
             elif intent.operation=='prepare':
@@ -1510,6 +1540,7 @@ class PicoNode(RuntimeNode):
             # A newer fenced intent owns the workflow. Keep the same measured
             # stop barrier; a cleanup failure remains a real operation error.
             reason='PICO_OPERATION_SUPERSEDED'
+            if intent.operation in FLIP_STAGES:self.flip_paths=None
             try:
                 await self.cancel_tool()
                 canceled=True

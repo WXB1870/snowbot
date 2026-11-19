@@ -16,6 +16,134 @@ from tests.support.pico import Rig
 
 
 class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    def test_early_flip_keeps_pending_stop_and_consumes_only_one_x(self):
+        for same_frame in (False, True):
+            with self.subTest(same_frame=same_frame):
+                rig=Rig(guided=True,dual=True)
+                rig.core.teleop_mode='bimanual_tool'
+                rig.core.flip_enabled=rig.core.early_flip_prepare=True
+                rig.core.phase='following'
+                rig.grips=[1.,1.]
+                rig.stopped=False
+                rig.step()
+                rig.grips=[0.,0.]
+                if same_frame:rig.buttons[0]=1
+                stop,=rig.step()
+                self.assertEqual(stop.operation,'stop')
+                if not same_frame:self.assertEqual(rig.click(0,0),[])
+                self.assertIs(rig.core.pending,stop)
+                self.assertEqual(rig.core.reason,'FLIP_WAIT_HOLD')
+                self.assertTrue(rig.core.complete(stop.token,True,now=rig.now))
+                prepare,=rig.step()
+                self.assertEqual(prepare.operation,'flip_prepare')
+                self.assertEqual(rig.step(),[])
+
+    async def test_early_flip_plans_while_moving_and_revalidates_before_move(self):
+        from types import SimpleNamespace as S
+        from unittest.mock import AsyncMock, Mock
+        from snowbot_teleop.replay import NAMES
+
+        for outcome in ('move','grip','y','fault','late_plan'):
+            with self.subTest(outcome=outcome):
+                rig=Rig(guided=True,dual=True)
+                rig.core.teleop_mode='bimanual_tool'
+                rig.core.flip_enabled=rig.core.early_flip_prepare=True
+                rig.stopped=False
+                intent,=rig.click(0,0)
+                self.assertEqual(rig.core.reason,'FLIP_WAIT_HOLD')
+                node=self.production('perform','current','wait_flip_start','prepare_hold_reference')
+                node.control=rig.core
+                node.execution_mode='impedance'
+                node.simulation=False
+                node.names=NAMES
+                node.handoff_complete=True
+                node.lease=node.stop_request=node.tool_request=None
+                node.profile=S(stop_timeout=5.,digest='profile',limits=dict.fromkeys(NAMES,(-1.,1.)))
+                node.runtime_parameters={'execution':{'held_reference_velocity_tolerance_rad_s':.005}}
+                node.tool_cfg=dict(feedback_max_age=.25,reference_kinematics=True,max_reference_error=.15)
+                node.state=S(instance_id='executor',lease_epoch=4,state='CANCELED',stop_failures=[],
+                             lease_active=False,revision=2,joints=S(name=NAMES,velocity=[.05]*len(NAMES)))
+                positions=dict.fromkeys(NAMES,0.)
+                measured=dict(positions,head_joint_1=0.)
+                hold=dict(positions=positions,instance_id='executor',epoch=4,revision=2,profile_hash='profile',
+                          lease_id='',boot_id=1,session=2,sequence=3)
+                node.reading=lambda:(node.state,measured)
+                node.now=lambda:rig.now
+                node.feedback=lambda:rig.core.feedback
+                node.cancel_tool=AsyncMock()
+                node.event=Mock()
+                node.move=AsyncMock()
+                node.prepare_hold_client=S(call_async=Mock(
+                    side_effect=lambda _:S(success=True,message=json.dumps(dict(hold,stamp=rig.now)))))
+                node.wait=AsyncMock(side_effect=lambda reply:reply)
+                async def plan(_, start):
+                    self.assertEqual(rig.core.reason,'FLIP_PLANNING')
+                    self.assertFalse(node.feedback().stopped)
+                    self.assertEqual(start,dict(positions,head_joint_1=0.))
+                    if outcome=='late_plan':rig.click(0,1)
+                    node.flip_paths={'flip_prepare':S(names=NAMES,points=((0.,)*len(NAMES),),duration=1.)}
+                node.plan_compact_flip=AsyncMock(side_effect=plan)
+                async def pause():
+                    self.assertEqual(rig.core.reason,'FLIP_WAIT_REST')
+                    node.move.assert_not_awaited()
+                    if outcome=='grip':
+                        rig.grips=[1.,1.];rig.step()
+                    elif outcome=='y':rig.click(0,1)
+                    elif outcome=='fault':
+                        rig.core.update_feedback(PicoFeedback(rig.now,False,rig.modes,healthy=False,
+                                                             fault='SNOWBOT_PDO_WKC'),rig.now)
+                    else:
+                        rig.stopped=True;rig.step()
+                        node.state.joints.velocity=[0.]*len(NAMES)
+                node.pause=AsyncMock(side_effect=pause)
+                await node.perform(intent)
+                node.plan_compact_flip.assert_awaited_once()
+                if outcome=='move':
+                    node.move.assert_awaited_once()
+                    self.assertEqual(node.move.await_args.kwargs['flip_start'],measured)
+                    self.assertEqual(rig.core.reason,'FLIP_READY')
+                else:
+                    node.move.assert_not_awaited()
+                    self.assertIsNone(node.flip_paths)
+                if outcome=='late_plan':self.assertEqual(rig.core.reason,'PICO_Y_STOP')
+                node.prepare_hold_client.call_async.assert_called_once()
+
+    async def test_early_flip_rechecks_hold_and_start_after_acquiring_lease(self):
+        from types import SimpleNamespace as S
+        from unittest.mock import AsyncMock, Mock
+        from snowbot_teleop.replay import NAMES
+
+        for axis,error in ((None,'HOLD_CHANGED'),(NAMES[2],'REPLAY_TRACKING_ERROR'),('head_joint_1','PREPARE_STATE_CHANGED')):
+            with self.subTest(axis=axis):
+                node=self.production('move')
+                node.move.__func__.__globals__['Lease']=S(Request=S)
+                node.state=S(instance_id='executor',lease_active=True,lease_epoch=2,revision=1)
+                node.instance_id='pico';node.names=NAMES;node.groups=('arms',)
+                node.position_contract=True;node.execution_mode='impedance'
+                node.profile=S(digest='profile',feedback_tolerances={'joint_position':.002})
+                node.tool_cfg=dict(reference_kinematics=True,max_reference_error=.15)
+                planned=dict(dict.fromkeys(NAMES,0.),head_joint_1=0.)
+                actual=planned.copy()
+                if axis:actual[axis]=.5
+                node.reading=lambda:(node.state,actual)
+                node.current=Mock()
+                node.feedback=lambda:S(stopped=True)
+                node.primitive_nominal_hold={'positions':dict.fromkeys(NAMES,0.)}
+                node.prepare_hold_reference=AsyncMock(return_value=node.primitive_nominal_hold)
+                if axis is None:node.prepare_hold_reference.side_effect=RuntimeError(error)
+                lease=S(ok=True,lease_id='lease',epoch=2,profile_hash='profile')
+                node.leases=S(call_async=Mock(return_value=lease))
+                node.wait=AsyncMock(return_value=lease)
+                node.release_lease=AsyncMock()
+                node.submit=S(call_async=Mock())
+                with self.assertRaisesRegex(RuntimeError,error):
+                    await node.move(S(operation='flip_prepare'),planned,1.,replay=S(names=NAMES,points=()),
+                                    flip_start=planned)
+                node.prepare_hold_reference.assert_awaited_once_with(unittest.mock.ANY,lease=lease,
+                                                                     previous=node.primitive_nominal_hold)
+                node.submit.call_async.assert_not_called()
+                node.release_lease.assert_awaited_once()
+
     def test_compact_flip_three_new_presses_without_extra_stop_wait(self):
         rig=Rig(guided=True,dual=True)
         rig.core.teleop_mode='bimanual_tool'
@@ -1246,7 +1374,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         async def plan(intent,feedback):
             self.assertEqual(feedback,holds[0]['positions'])
             node.flip_paths=plans
-        async def move(intent,targets,duration,*,replay):
+        async def move(intent,targets,duration,*,replay,flip_start=None):
             self.assertIs(node.primitive_nominal_hold,holds[FLIP_STAGES.index(intent.operation)])
             self.assertIs(replay,plans[intent.operation])
             node.state.lease_epoch+=2

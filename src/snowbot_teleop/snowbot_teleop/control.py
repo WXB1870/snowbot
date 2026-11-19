@@ -89,6 +89,7 @@ class PicoControl:
         self.prepare_blocked = False
         self.virtual = False
         self.pending = None
+        self.early_flip_prepare = False
         self.desired = ['closed','closed']
         self.direct_grippers = direct_grippers
         self.independent_grippers = False
@@ -389,12 +390,19 @@ class PicoControl:
             self.a_since=None;self.prepare_blocked=True;self.reason='PREPARE_RELEASED'
             return
         mode_stop=self.dual_modes and presses[5]
+        early_flip=(self.early_flip_prepare and self.flip_enabled and not self.fault_active and
+                    not independent and self.flip_step==0 and
+                    self.stamp>self.changed_at and
+                    presses[0] and not mode_stop and not any(clutch_changed) and
+                    not any(states[i] for i in (3,4,5,7)) and
+                    all(f.grip<self.settings['grip_release_threshold'] for f in pair))
         if self.phase in ('following','engaging','switching') and (follow_release or mode_stop):
             # A simultaneous release must not erase the operator's B request.
             # It still stops only; switching requires another released press.
             self.phase,self.reason='tool_standby',('MODE_SWITCH_REQUIRES_STOP' if mode_stop else 'SQUEEZE_RELEASED')
             self.squeeze_released=[f.grip<self.settings['grip_release_threshold'] or changed for f,changed in zip(pair,clutch_changed)]
-            self.emit('stop');return
+            self.emit('stop')
+            if not early_flip:return
         if self.phase=='preparing' and (not states[4] or not all(f.grip<self.settings['grip_release_threshold'] for f in pair) or any(clutch_changed)):
             self.phase,self.reason='standby','PREPARE_RELEASED'
             self.prepare_blocked=True;self.emit('stop');return
@@ -449,7 +457,11 @@ class PicoControl:
             self.armed[3]=not states[3];self.armed[7]=not states[7]
             self.squeeze_released=[False,False]
             self.emit('stop');return
-        if self.pending and self.pending.operation not in ('grippers','manual_grippers'):return
+        if self.pending and self.pending.operation not in ('grippers','manual_grippers'):
+            if (early_flip and self.phase=='tool_standby' and self.reason=='SQUEEZE_RELEASED' and
+                    self.pending.operation=='stop'):
+                self.phase,self.reason='flipping','FLIP_WAIT_HOLD'
+            return
         if self.stamp <= self.changed_at:return
         if self.phase=='gripper_control':
             if presses[5]:
@@ -545,8 +557,8 @@ class PicoControl:
             return
         if self.phase in ('standby','tool_standby','flip_wait'):
             if self.flip_enabled and not independent and presses[0] and not any(states[index] for index in (3,4,5,7)):
-                if self.rest(now) and all(frame.grip<self.settings['grip_release_threshold'] for frame in pair):
-                    self.phase,self.reason='flipping',FLIP_STAGES[self.flip_step].upper()
+                if (early_flip or self.rest(now)) and all(frame.grip<self.settings['grip_release_threshold'] for frame in pair):
+                    self.phase,self.reason='flipping',('FLIP_WAIT_HOLD' if early_flip else FLIP_STAGES[self.flip_step].upper())
                     self.emit(FLIP_STAGES[self.flip_step])
                 return
             if self.dual_modes:
@@ -661,7 +673,9 @@ class PicoControl:
         if operation=='stop':
             if self.reason=='GRIPPER_CONTROL_EXIT_REQUESTED':
                 self.reason='GRIPPER_CONTROL_EXITED'
-            # Other latched reasons remain; stopping never starts another action.
+            if self.phase=='flipping' and self.reason=='FLIP_WAIT_HOLD':
+                self.emit(FLIP_STAGES[0])
+            # The only continuation is the separate, explicit X request above.
         elif operation in FLIP_STAGES:
             self.flip_step=(FLIP_STAGES.index(operation)+1)%len(FLIP_STAGES)
             self.phase='flip_wait' if self.flip_step else 'tool_standby'
@@ -771,7 +785,9 @@ class PicoControl:
 def loading_guide(view, modes):
     """One operator instruction shared by the headset and computer view."""
     if view['phase']=='flipping':
-        title={'FLIP_PREPARE':'正在衔接翻铲准备位','FLIP_DUMP':'正在翻铲','FLIP_RETURN':'正在回到原铲姿'}
+        title={'FLIP_WAIT_HOLD':'已受理翻铲，等待保持参考','FLIP_PLANNING':'正在规划翻铲',
+               'FLIP_WAIT_REST':'轨迹已校验，等待关节停稳','FLIP_PREPARE':'正在衔接翻铲准备位',
+               'FLIP_DUMP':'正在翻铲','FLIP_RETURN':'正在回到原铲姿'}
         return dict(title=title[view['reason']],detail='Y 取消',key='Y',step='flipping')
     if view['phase']=='flip_wait':
         title='准备位已到' if view['flip_step']==1 else '翻铲完成'
