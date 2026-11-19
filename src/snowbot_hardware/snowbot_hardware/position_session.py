@@ -4,12 +4,13 @@ import math
 import os
 import time
 import resource
+from pathlib import Path
 
 from snowbot_hardware.protocol import CommandNotSent, SnowbotIO, GROUPS
 from snowbot_hardware.session import (CONTROL_GROUPS, CONTROL_NAMES, ROS_FEEDBACK_TIMEOUT_S,
                                       TARGET_FEEDBACK_MAX_AGE_S, SessionHealth, SourceEnvelope, new_session_id)
 from bindu_runtime.teleop_deployment import TARGET_STREAM_LIMIT_DEFAULTS, target_stream_limits
-from .parameters import load_parameters, parameters_for
+from .parameters import load_parameters, load_prepare_position_tolerance, parameters_for
 
 
 from bindu_runtime.stop_evidence import sampled_nominal_reference
@@ -181,10 +182,7 @@ class PositionSessionDevices:
                                          profile.feedback_tolerances['joint_velocity']))
         self.io.replay_position_tolerances = {n:max(math.radians(2), profile.stop_position_tolerances.get(
             n, profile.feedback_tolerances['joint_position'])) for n in CONTROL_NAMES}
-        from pathlib import Path
-        from .parameters import load_mode_config
-        self.io.replay_prepare_tolerance = load_mode_config(Path(node.profile_path).with_name('teleop.json'),
-                                                          'real')['prepare_position_tolerance_rad']
+        self.io.replay_prepare_tolerance = load_prepare_position_tolerance(Path(node.profile_path).parent)
         self.io.held_reference = self.held_reference
         self.io.prepare_replay = self.prepare_replay
         self.io.stop_confirmation_window = self.runtime_parameters['execution']['stop_confirmation_window_s']

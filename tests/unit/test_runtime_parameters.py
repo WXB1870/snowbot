@@ -252,6 +252,16 @@ class RuntimeParameterTests(unittest.TestCase):
         real['grippers']['left']['kp']=1.
         self.assertEqual(load_mode_config(base/'devices/grippers.json','real')['grippers']['left']['kp'],100.)
 
+    def test_prepare_tolerance_loads_real_setting_in_both_config_layouts(self):
+        from bindu_contracts.resources import package_share
+        from snowbot_hardware.parameters import load_prepare_position_tolerance
+        base = package_share('snowbot_bringup')/'config/robots/snowbot'
+        self.assertEqual(load_prepare_position_tolerance(base/'model'), .035)
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = Path(tmp)
+            (legacy/'teleop.json').write_text(json.dumps({'prepare_position_tolerance_rad': .02}))
+            self.assertEqual(load_prepare_position_tolerance(legacy), .02)
+
     def test_mode_selection_rejects_missing_wrong_or_malformed_scope(self):
         for config,mode in (({},'auto'),({'simulation_only':True},'real'),
                             ({},'simulation'),({'modes':None},'real'),

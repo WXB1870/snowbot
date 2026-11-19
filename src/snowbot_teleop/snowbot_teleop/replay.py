@@ -287,7 +287,7 @@ def plan_prepare(path, robot, measured, speed=1., *, reference=None):
     from bindu_execution.interpolation import Curve, State
     from bindu_kinematics.tool_geometry import make_collision_checker
     from bindu_kinematics.bimanual_worker import prepare_limit_reference
-    from snowbot_hardware.parameters import load_mode_config
+    from snowbot_hardware.parameters import load_prepare_position_tolerance
 
     manifest = load_library(Path(path).resolve())
     home = load_replay(path, manifest['home_node'].split(':')[0], speed, waist_lead_s=0.)
@@ -303,13 +303,13 @@ def plan_prepare(path, robot, measured, speed=1., *, reference=None):
         if not profile.limits[name][0]-tolerance <= measured[name] <= profile.limits[name][1]+tolerance:
             raise ValueError('PREPARE_START_JOINT_LIMIT:'+name)
     after = tuple(manifest['nodes'][manifest['preparation']['goal_node']])
-    config = load_mode_config(robot.tool_config.with_name('teleop.json'), 'real')
+    prepare_tolerance = load_prepare_position_tolerance(robot.tool_config.parent)
     recovering = any(not profile.limits[n][0] <= measured[n] <= profile.limits[n][1] for n in NAMES)
     start = measured
     reference_source = 'measured'
     if reference is not None:
         start = prepare_limit_reference(profile, NAMES, measured, reference, dict(zip(NAMES, after)),
-                                        tolerance, float(config['prepare_position_tolerance_rad']))
+                                        tolerance, float(prepare_tolerance))
         reference_source = 'confirmed_pause'
     elif recovering:
         if all(max(profile.limits[n][0]-measured[n], measured[n]-profile.limits[n][1], 0.)

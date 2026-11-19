@@ -98,9 +98,12 @@ def check_runtime(args, robot):
     """Load native libraries/typesupport and construct QP; no targets or device IO."""
     if args['runtime_mode'] == 'real':
         from snowbot_hardware.protocol import SnowbotIO
+        from snowbot_hardware.parameters import load_prepare_position_tolerance
         # Match the adapter's profile guard before launching any control node.
         # Construction is passive; no device or ROS publisher is created.
         SnowbotIO(robot.profile, lambda *_: None, lambda: 0., command_enabled=False)
+        for directory in {robot.profile_path.parent, robot.tool_config.parent}:
+            load_prepare_position_tolerance(directory)
     from rclpy.type_support import check_for_type_support
     from bindu_kinematics.bimanual import BimanualQP
 

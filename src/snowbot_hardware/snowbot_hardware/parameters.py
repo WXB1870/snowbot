@@ -222,6 +222,15 @@ def load_mode_config(path, mode):
     return select_mode_config(json.loads(Path(path).read_text()), mode)
 
 
+def load_prepare_position_tolerance(config_dir):
+    """Read the real Prepare tolerance for split and legacy flat profiles."""
+    directory = Path(config_dir)
+    path = directory/'teleop.json'
+    if directory.name == 'model' and not path.is_file():
+        path = directory.parent/'control/teleop.json'
+    return load_mode_config(path, 'real')['prepare_position_tolerance_rad']
+
+
 def mode_config_digest(config, mode):
     """Bind device feedback to the resolved values and their runtime mode."""
     if mode not in ('real', 'simulation') or 'modes' in config:
