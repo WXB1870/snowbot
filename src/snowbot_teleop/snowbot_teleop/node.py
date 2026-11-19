@@ -1680,8 +1680,8 @@ class PicoNode(RuntimeNode):
         if self.base:
             self.base.close()
         self.validator.close()
-        return super().destroy_node()
         if self.flip_pool is not None:self.flip_pool.shutdown(wait=False,cancel_futures=True)
+        return super().destroy_node()
 
 
 def main():
