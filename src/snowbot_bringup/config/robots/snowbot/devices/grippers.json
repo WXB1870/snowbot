@@ -31,8 +31,7 @@
         "right": {
           "closed": -0.26,
           "max_speed": 0.5,
-          "open": 0.8,
-          "virtual": -0.24
+          "open": 0.8
         }
       },
       "independent_trigger_control": true
@@ -48,8 +47,7 @@
         "right": {
           "closed": 0.0,
           "max_speed": 0.2,
-          "open": 0.4,
-          "virtual": 0.02
+          "open": 0.4
         }
       },
       "simulation_only": true

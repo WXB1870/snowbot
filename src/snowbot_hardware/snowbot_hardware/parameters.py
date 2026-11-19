@@ -171,6 +171,13 @@ def apply_deployment_ground_clearance(node, config):
     return config if clearance == default else apply_vr_ground_clearance(config, clearance)
 
 
+def require_dual_axial_grasp(config):
+    if (config.get('grasp_reference_source') != 'measured_axial' or
+            config.get('measured_grasp_policy', 'enforce') != 'enforce' or
+            not config.get('left_axial_grasp') or not config.get('right_axial_grasp')):
+        raise ValueError('SNOWBOT_POSITION_REQUIRES_MEASURED_DUAL_AXIAL_GRASP')
+
+
 def apply_tool_timing(config, parameters):
     """Apply tool runtime settings."""
     from bindu_contracts.teleoperation import tool_with_timing

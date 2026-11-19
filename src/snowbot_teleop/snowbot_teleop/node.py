@@ -71,7 +71,7 @@ class PicoNode(RuntimeNode):
         self.declare_parameter('gripper_config','',descriptor=ParameterDescriptor(read_only=True))
         self.declare_parameter('base_config','',descriptor=ParameterDescriptor(read_only=True))
         self.declare_parameter('command_enabled',False,descriptor=ParameterDescriptor(read_only=True))
-        from snowbot_hardware.parameters import apply_deployment_ground_clearance, load_parameters, apply_tool_timing, load_mode_config
+        from snowbot_hardware.parameters import apply_deployment_ground_clearance, load_parameters, apply_tool_timing, load_mode_config, require_dual_axial_grasp
         self.runtime_parameters=load_parameters(self.declare_parameter('parameters_config','',descriptor=ParameterDescriptor(read_only=True)).value or None)
         self.base = None
         if self.get_parameter('base_config').value:
@@ -92,6 +92,7 @@ class PicoNode(RuntimeNode):
             raise ValueError('PICO_ACTUATOR_BACKEND_UNAVAILABLE:'+self.backend)
         self.tool_cfg=load_tool_config(self.get_parameter('tool_config').value)
         if self.position_contract:
+            require_dual_axial_grasp(self.tool_cfg)
             self.tool_cfg = apply_deployment_ground_clearance(self, self.tool_cfg)
             self.tool_cfg=apply_tool_timing(self.tool_cfg,self.runtime_parameters)
         self.automatic_close_grippers=self.cfg.get('automatic_close_grippers',False)
@@ -107,8 +108,7 @@ class PicoNode(RuntimeNode):
             raise ValueError('PICO_TOOL_GRASP_CONFIRMATION_CONFIG')
         self.operator_grasp=confirmation=='operator'
         self.operator_grasp_positions={}
-        if self.operator_grasp and not self.unheld_test and (not self.position_contract or
-                self.tool_cfg.get('grasp_reference_source') not in ('measured_rigid','measured_axial')):
+        if self.operator_grasp and not self.unheld_test and not self.position_contract:
             raise ValueError('PICO_OPERATOR_GRASP_REQUIRES_MEASURED_REFERENCE')
         if (not self.tool_cfg.get('right_axial_grasp') or self.tool_cfg.get('collision_scope')!='configured_tool_geometry' or
                 not self.position_contract and not self.tool_cfg.get('demo',{}).get('initial_positions_rad')):
@@ -218,7 +218,7 @@ class PicoNode(RuntimeNode):
         self.independent_grippers=bool(self.position_ops and
             self.position_ops.config.get('independent_trigger_control',False))
         self.control.independent_grippers=self.independent_grippers
-        self.control.continuous_axial=self.tool_cfg.get('grasp_reference_source')=='measured_axial'
+        self.control.continuous_axial=self.position_contract
         self.leases=self.create_client(Lease,'execution/lease')
         self.submit=self.create_client(SubmitMotion,'execution/submit')
         self.stop_client=self.create_client(ControlExecution,'execution/control')
@@ -1406,19 +1406,12 @@ class PicoNode(RuntimeNode):
                 await self.select_tool_mode(intent,intent.value)
             elif intent.operation=='switch_grasp':
                 if self.position_contract:
-                    if getattr(self.control,'continuous_axial',False) or self.unheld_test or self.operator_grasp or not self.position_ops.axial_available:
-                        raise RuntimeError('PICO_AXIAL_GRASP_UNAVAILABLE')
-                    target=self.position_ops.grasp_target(intent.value)
-                    await self.validate_prepare(intent,target)
-                    await self.position_ops.switch_grasp(intent)
-                    self.current(intent)
-                    await self.confirm_tool(intent)
-                else:
-                    if self.control.load!='held' or self.feedback().modes[0]!='closed':raise RuntimeError('PICO_LEFT_SUPPORT_REQUIRED')
-                    cfg=self.cfg['grippers']['right']
-                    target={cfg['joint']:cfg['virtual' if intent.value else 'closed']}
-                    await self.validate_prepare(intent,target)
-                    await self.move(intent,target,self.cfg['gripper_duration'],fit_duration=True)
+                    raise RuntimeError('PICO_AXIAL_GRASP_UNAVAILABLE')
+                if self.control.load!='held' or self.feedback().modes[0]!='closed':raise RuntimeError('PICO_LEFT_SUPPORT_REQUIRED')
+                cfg=self.cfg['grippers']['right']
+                target={cfg['joint']:cfg['virtual' if intent.value else 'closed']}
+                await self.validate_prepare(intent,target)
+                await self.move(intent,target,self.cfg['gripper_duration'],fit_duration=True)
             elif intent.operation=='follow':
                 if self.position_contract:
                     self.event('PICO_ENGAGE_CHECK',json.dumps(dict(token=intent.token,
@@ -1547,8 +1540,8 @@ class PicoNode(RuntimeNode):
                 capabilities=dict(prepare=self.prepare_positions is not None,
                     independent_arms=self.position_contract,mode_switch=self.position_contract,
                     grippers=bool(self.position_ops.config['calibrated'] or self.position_ops.config.get('allow_uncalibrated_direct', False)) if self.position_ops else True,
-                    continuous_axial_grasp=getattr(self.control,'continuous_axial',False),
-                    axial_grasp=not getattr(self.control,'continuous_axial',False) and not self.unheld_test and (not self.operator_grasp and self.position_ops.axial_available if self.position_ops else True)),
+                    continuous_axial_grasp=self.position_contract,
+                    axial_grasp=not self.position_contract and not self.unheld_test),
                 measured_grasp_policy='unheld_test' if self.unheld_test else 'enforce',
                 tool_grasp_confirmation='unheld_test' if self.unheld_test else 'operator' if self.operator_grasp else 'calibrated',
                 direction_reference=getattr(self,'tool_cfg',{}).get('direction_reference','fixed'),

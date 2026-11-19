@@ -317,9 +317,7 @@
       -0.6427876096865394,
       0,
       0.766044443118978
-    ],
-    "press_threshold": 0.7,
-    "release_threshold": 0.3
+    ]
   },
   "collision_joint_step_rad": 0.01,
   "geometry_step_backtracking": true,

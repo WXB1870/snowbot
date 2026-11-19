@@ -100,6 +100,22 @@ class RuntimeParameterTests(unittest.TestCase):
             self.assertEqual([original[key] for key in keys], [1.,.5,1.5,150000,.5,30.])
             self.assertTrue(set(keys).isdisjoint(json.loads((base/name).read_text())))
 
+    def test_position_tool_requires_both_measured_grasp_axes(self):
+        from bindu_contracts.resources import package_share
+        from bindu_contracts.teleoperation import load_tool_config
+        from snowbot_hardware.parameters import require_dual_axial_grasp
+
+        base = package_share('snowbot_bringup') / 'config/robots/snowbot/model'
+        config = load_tool_config(base / 'bimanual_snowbot_real.json')
+        require_dual_axial_grasp(config)
+        for key, value in (('left_axial_grasp', None), ('right_axial_grasp', None),
+                           ('grasp_reference_source', 'measured_rigid'),
+                           ('grasp_reference_source', 'configured'),
+                           ('measured_grasp_policy', 'unheld_test')):
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(
+                    ValueError, 'SNOWBOT_POSITION_REQUIRES_MEASURED_DUAL_AXIAL_GRASP'):
+                require_dual_axial_grasp(dict(config, **{key: value}))
+
     def test_shared_input_deadline_reaches_actual_session(self):
         import numpy as np
         from bindu_contracts.teleoperation import VRFrame

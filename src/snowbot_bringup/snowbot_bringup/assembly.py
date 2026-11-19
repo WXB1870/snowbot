@@ -14,7 +14,7 @@ from bindu_runtime.teleop_deployment import TARGET_STREAM_LIMIT_DEFAULTS, target
 
 def assemble(context):
     value = lambda name, default='': LaunchConfiguration(name, default=default).perform(context)
-    from snowbot_hardware.parameters import load_parameters, validate_pico_timing, load_mode_config
+    from snowbot_hardware.parameters import load_parameters, validate_pico_timing, load_mode_config, require_dual_axial_grasp
     runtime_parameters = load_parameters(value('parameters_config') or None)
     input_settings = runtime_parameters['pico']
     def enabled(name, default='true'):
@@ -40,6 +40,8 @@ def assemble(context):
     robot = RobotSetup.load(selection, overrides=overrides)
     tool_settings=json.loads(robot.tool_config.read_text())
     position_contract=position_contract_for(tool_settings)
+    if position_contract:
+        require_dual_axial_grasp(tool_settings)
     clearance = value('vr_min_ground_clearance_m')
     ground_parameters = {}
     if clearance:

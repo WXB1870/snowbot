@@ -11,7 +11,8 @@ def load_grippers(config, profile, mode):
 
 def load_tool(node, config):
     from rcl_interfaces.msg import ParameterDescriptor
-    from snowbot_hardware.parameters import apply_deployment_ground_clearance, load_parameters, apply_tool_timing
+    from snowbot_hardware.parameters import apply_deployment_ground_clearance, load_parameters, apply_tool_timing, require_dual_axial_grasp
+    require_dual_axial_grasp(config)
     node.runtime_parameters = load_parameters(node.declare_parameter(
         'parameters_config', '', descriptor=ParameterDescriptor(read_only=True)).value or None)
     config = apply_deployment_ground_clearance(node, config)

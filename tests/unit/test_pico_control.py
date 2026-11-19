@@ -672,12 +672,11 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 cfg={'tool_grasp_confirmation':'calibrated'})
             exec(code,{'self':owner})
             self.assertIs(owner.unheld_test,unheld)
-        for source in ('measured_rigid','measured_axial'):
-            owner=S(tool_cfg=dict(right_axial_grasp={'configured':True},
-                collision_scope='configured_tool_geometry',
-                grasp_reference_source=source),position_contract=True,cfg={'tool_grasp_confirmation':'operator'})
-            exec(code,{'self':owner})
-            self.assertTrue(owner.operator_grasp)
+        owner=S(tool_cfg=dict(right_axial_grasp={'configured':True},
+            collision_scope='configured_tool_geometry',
+            grasp_reference_source='measured_axial'),position_contract=True,cfg={'tool_grasp_confirmation':'operator'})
+        exec(code,{'self':owner})
+        self.assertTrue(owner.operator_grasp)
         owner.cfg={}
         with self.assertRaisesRegex(ValueError,'TOOL_GRASP_CONFIRMATION_CONFIG'):
             exec(code,{'self':owner})
@@ -951,18 +950,17 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
             node.control.lock.assert_not_called()
             node.position_ops.reading.assert_not_called()
 
-    async def test_unheld_rejects_axial_switch_before_any_gripper_command(self):
+    async def test_position_contract_rejects_axial_switch_before_any_gripper_command(self):
         from types import SimpleNamespace as S
         from unittest.mock import Mock,AsyncMock
-        for unheld,continuous in ((True,False),(False,True)):
-            node=self.production('perform');node.unheld_test=unheld;node.operator_grasp=False
-            node.position_contract=True;node.position_ops=S(axial_available=True,grasp_target=Mock())
-            node.cancel_tool=AsyncMock();node.current=Mock();node.now=lambda:0.;node.event=Mock();node.simulation=False
-            node.control=S(complete=Mock(),continuous_axial=continuous)
-            await node.perform(S(operation='switch_grasp',token=1,value=True))
-            node.position_ops.grasp_target.assert_not_called()
-            args=node.control.complete.call_args.args
-            self.assertFalse(args[1]);self.assertIn('PICO_AXIAL_GRASP_UNAVAILABLE',args[2])
+        node=self.production('perform');node.position_contract=True
+        node.cancel_tool=AsyncMock();node.current=Mock();node.now=lambda:0.;node.event=Mock();node.simulation=False
+        node.control=S(complete=Mock());node.position_ops=Mock();node.move=AsyncMock()
+        await node.perform(S(operation='switch_grasp',token=1,value=True))
+        self.assertEqual(node.position_ops.mock_calls, [])
+        node.move.assert_not_awaited()
+        args=node.control.complete.call_args.args
+        self.assertFalse(args[1]);self.assertIn('PICO_AXIAL_GRASP_UNAVAILABLE',args[2])
 
     async def test_prepared_residual_inside_its_band_does_not_acquire_or_move_again(self):
         from types import SimpleNamespace as S

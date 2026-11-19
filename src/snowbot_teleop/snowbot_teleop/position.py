@@ -223,27 +223,16 @@ class PositionOperations:
                     result.append('unknown')
                     continue
                 # During loaded following, contact can change velocity while
-                # the opening stays inside its calibrated band. Switching and
-                # stop completion still require stationary measured feedback.
+                # the opening stays inside its calibrated band.
                 if not require_stationary and msg.state in ('MOVING','STOPPING'):
                     result.append('unknown');continue
-                result.append(next((mode for mode in ('closed', 'virtual', 'open') if
-                    mode in self.config['grippers'][side] and
+                result.append(next((mode for mode in ('closed', 'open') if
                     abs(msg.measured_position-self.config['grippers'][side][mode]) <=
                     self.config['position_tolerance'] and
                     (not require_stationary or abs(msg.measured_velocity) <= self.config['velocity_tolerance'])), 'unknown'))
             except RuntimeError:
                 result.append('unknown')
         return tuple(result)
-
-    @property
-    def axial_available(self):
-        return self.config['calibrated'] and 'virtual' in self.config['grippers']['right']
-
-    def grasp_target(self, virtual):
-        if not self.axial_available:
-            raise RuntimeError('PICO_AXIAL_GRASP_UNAVAILABLE')
-        return {JOINTS['right']:self.config['grippers']['right']['virtual' if virtual else 'closed']}
 
     def stopped(self, readings=None):
         if (self.stop_unconfirmed or self.acquire_future is not None or self.release_pending or
@@ -463,42 +452,4 @@ class PositionOperations:
         finally:
             if direct and not automatic:
                 n.control.gripper_update_token=None
-            await self.release()
-
-    async def switch_grasp(self, intent):
-        """Position-mode change only; no contact, force or slip confirmation."""
-        n = self.node
-        if not self.axial_available:
-            raise RuntimeError('PICO_AXIAL_GRASP_UNAVAILABLE')
-        if self.modes()[0] != 'closed':
-            raise RuntimeError('PICO_LEFT_GRIPPER_NOT_CLOSED')
-        target = self.config['grippers']['right']['virtual' if intent.value else 'closed']
-        lease = await self.acquire([GROUPS['right']])
-        try:
-            n.current(intent)
-            await self.request('authorize_grasp')
-            n.current(intent)
-            await self.request('virtual' if intent.value else 'rigid', 'right')
-            issued = n.now()
-            end, renew_at = time.monotonic()+self.config['motion_timeout']+1., 0.
-            while time.monotonic() < end:
-                n.current(intent)
-                if self.modes()[0] != 'closed':
-                    raise RuntimeError('PICO_LEFT_GRIPPER_NOT_CLOSED')
-                state = self.reading('right')
-                if state.state in ('FAILED', 'FAULT'):
-                    raise RuntimeError('PICO_GRIPPER_OPERATION_FAILED')
-                if (state.position_reached and state.epoch == lease.epoch and
-                        state.control_sequence >= self.sequence and seconds(state.feedback_stamp) > issued and
-                        abs(state.measured_position-target) <= self.config['position_tolerance']):
-                    return
-                if time.monotonic() >= renew_at:
-                    response = await n.wait(self.leases.call_async(Lease.Request(operation='renew',
-                        lease_id=lease.lease_id, epoch=lease.epoch)))
-                    if not response.ok:
-                        raise RuntimeError(response.code)
-                    renew_at = time.monotonic()+parameters_for(n,'pico')['renewal_period_s']
-                await n.pause()
-            raise RuntimeError('PICO_GRIPPER_FEEDBACK_TIMEOUT')
-        finally:
             await self.release()
