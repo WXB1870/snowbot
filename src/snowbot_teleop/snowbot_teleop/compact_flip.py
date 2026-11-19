@@ -19,13 +19,14 @@ def geometry(settings_path, urdf):
     checker = make_collision_checker(display, recipe, conservative_convex=True, validation_only=True)
     model = pin.buildModelFromUrdf(str(display))
     data = model.createData()
+    neutral = pin.neutral(model)
     names = tuple(str(name) for name in model.names[1:])
     frame_ids = {str(frame.name): index for index, frame in enumerate(model.frames)}
     indices = [model.joints[model.getJointId(name)].idx_q for name in names]
 
     def fk(joints, frames):
-        positions = pin.neutral(model)
-        positions[indices] = [joints[name] for name in names]
+        positions = neutral.copy()
+        positions[indices] = joints
         pin.framesForwardKinematics(model, data, positions)
         return [data.oMf[frame_ids[frame]].homogeneous.copy() for frame in frames]
 
@@ -46,6 +47,8 @@ def plan_flip(settings_path, config, profile, measured, names):
     lower, upper = np.array([profile.limits[name] for name in names]).T
     frames = (config['left_frame'], config['right_frame'])
     fixed = {name: measured[name] for name in model_names}
+    model_positions = np.array([fixed[name] for name in model_names], dtype=float)
+    controlled_slots = [model_names.index(name) for name in names]
     right_grasp = config['right_axial_grasp']
     right_axis = np.asarray(config['right_to_tool']).reshape(4, 4)[:3, :3] @ right_grasp['axis_in_tool']
     right_point = np.r_[right_grasp['grip_in_right_flange_m'], 1.]
@@ -65,8 +68,8 @@ def plan_flip(settings_path, config, profile, measured, names):
                      for field in ('speed', 'acceleration', 'jerk')])
 
     def state(values):
-        joints = fixed | dict(zip(names, values))
-        left, right = fk(joints, frames)
+        model_positions[controlled_slots] = values
+        left, right = fk(model_positions, frames)
         handle = left[:3, :3] @ left_axis
         shaft = right[:3, :3] @ right_axis
         rotation = dual_grip_basis(shaft, handle) @ tool_basis.T
@@ -74,29 +77,38 @@ def plan_flip(settings_path, config, profile, measured, names):
         tool = np.eye(4)
         tool[:3, :3], tool[:3, 3] = rotation, origin
         # In tool coordinates, these retain the grip spacing and included axis angle.
-        return tool, rotation.T @ ((right @ right_point)[:3] - origin), rotation.T @ handle, joints
+        return tool, rotation.T @ ((right @ right_point)[:3] - origin), rotation.T @ handle
 
     if np.any(start < lower) or np.any(start > upper):
         raise ValueError('FLIP_START_JOINT_LIMIT')
-    initial, grasp_point, grasp_axis, _ = state(start)
+    initial, grasp_point, grasp_axis = state(start)
 
     def height(tool):
         return min(points @ tool[2, :3] + tool[2, 3])
 
     def solve(previous, target, posture):
         values = previous.copy()
+        seed = previous[indices]
+        lo, hi = lower[indices], upper[indices]
+        moving_posture = posture[indices]
+        proximal_posture = posture[proximal]
+        target_rotation = target[:3, :3].T
+        target_center = (target @ center)[:3]
+        limit_margin = np.deg2rad(8)
 
         def residual(moving):
             values[indices] = moving
-            tool, point, axis, _ = state(values)
-            return np.r_[210 * (point - grasp_point), 55 * (axis - grasp_axis),
-                         55 * Rotation.from_matrix(target[:3, :3].T @ tool[:3, :3]).as_rotvec(),
-                         210 * ((tool @ center)[:3] - (target @ center)[:3]),
-                         .75 * (values[proximal] - posture[proximal]), .25 * (moving - previous[indices]),
-                         .16 * (moving - posture[indices]),
-                         np.maximum(0., np.deg2rad(8) - np.minimum(moving - lower[indices], upper[indices] - moving))]
+            tool, point, axis = state(values)
+            return np.concatenate((
+                210 * (point - grasp_point), 55 * (axis - grasp_axis),
+                55 * Rotation.from_matrix(target_rotation @ tool[:3, :3]).as_rotvec(),
+                210 * ((tool @ center)[:3] - target_center),
+                .75 * (values[proximal] - proximal_posture), .25 * (moving - seed),
+                .16 * (moving - moving_posture),
+                np.maximum(0., limit_margin - np.minimum(moving - lo, hi - moving)),
+            ))
 
-        values[indices] = least_squares(residual, previous[indices], bounds=(lower[indices], upper[indices]),
+        values[indices] = least_squares(residual, seed, bounds=(lo, hi),
                                         max_nfev=45, ftol=2e-6, xtol=2e-6).x
         return values
 
@@ -123,13 +135,13 @@ def plan_flip(settings_path, config, profile, measured, names):
         positions = np.clip(positions, lower, upper)
         samples = []
         for stamp, values in zip(times, positions):
-            tool, point, axis, joints = state(values)
+            tool, point, axis = state(values)
             if (np.linalg.norm(point - grasp_point) > config['grasp_position_tolerance_m'] or
                     np.arccos(np.clip(axis @ grasp_axis, -1., 1.)) > config['grasp_rotation_tolerance_rad']):
                 raise ValueError('FLIP_GRASP_CHANGED')
             if height(tool) < minimum_height - 1e-6:
                 raise ValueError('FLIP_GROUND_CLEARANCE')
-            samples.append(dict(t=float(stamp), q=joints, tool=tool))
+            samples.append(dict(t=float(stamp), q=fixed | dict(zip(names, values)), tool=tool))
         check(samples)
         return times.tolist(), positions.tolist()
 
