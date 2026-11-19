@@ -5,6 +5,7 @@
   "pose_jump_rotation_rad": 1.2,
   "pose_jump_translation_m": 0.35,
   "schema_version": 2,
+  "compact_flip": "package://snowbot_bringup/config/robots/snowbot/control/compact_flip.json",
   "modes": {
     "real": {
       "automatic_close_grippers": true,

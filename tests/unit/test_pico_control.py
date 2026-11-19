@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from bindu_contracts.teleoperation import VRFrame
 from bindu_teleoperation.vr.receiver import decode_controller, ButtonCounters
-from snowbot_teleop.control import PicoControl, PicoFeedback, PICO_MAPPING, temporary_capture_refusal
+from snowbot_teleop.control import PicoControl, PicoFeedback, FLIP_STAGES, PICO_MAPPING, temporary_capture_refusal
 from bindu_teleoperation.bimanual_session import BimanualSession
 
 
@@ -16,6 +16,57 @@ from tests.support.pico import Rig
 
 
 class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    def test_compact_flip_three_new_presses_without_extra_stop_wait(self):
+        rig=Rig(guided=True,dual=True)
+        rig.core.teleop_mode='bimanual_tool'
+        rig.core.flip_enabled=True
+        for stage in FLIP_STAGES:
+            rig.buttons[0]=1
+            self.assertEqual([effect.operation for effect in rig.step()],[stage])
+            self.assertEqual(rig.step(),[])
+            rig.complete()
+            self.assertEqual(rig.step(),[])
+            rig.buttons[0]=0
+            self.assertEqual(rig.step(),[])
+        self.assertEqual(rig.core.flip_step,0)
+        self.assertEqual(rig.core.reason,'FLIP_RETURNED')
+
+    def test_compact_flip_cancellation_and_regrip_clear_return(self):
+        rig=Rig(guided=True,dual=True)
+        rig.core.teleop_mode='bimanual_tool'
+        rig.core.flip_enabled=True
+        rig.click(0,0);rig.complete()
+        rig.click(0,0);rig.complete()
+        self.assertEqual(rig.core.flip_step,2)
+        rig.step()
+        rig.grips=[1.,1.]
+        self.assertEqual([effect.operation for effect in rig.step()],['follow'])
+        self.assertEqual(rig.core.flip_step,0)
+
+    def test_compact_flip_failed_preflight_keeps_manual_takeover(self):
+        rig=Rig(guided=True,dual=True)
+        rig.core.teleop_mode='bimanual_tool'
+        rig.core.flip_enabled=True
+        rig.click(0,0)
+        intent=rig.core.pending
+        rig.core.complete(intent.token,False,'FLIP_PRECHECK:ValueError:SHAFT_CLEARANCE',rig.now,rejected=True)
+        self.assertEqual(rig.core.phase,'standby')
+        self.assertEqual(rig.core.flip_step,0)
+        rig.step()
+        rig.grips=[1.,1.]
+        self.assertEqual([effect.operation for effect in rig.step()],['follow'])
+
+    def test_compact_flip_y_cancels_inflight_stage(self):
+        rig=Rig(guided=True,dual=True)
+        rig.core.teleop_mode='bimanual_tool'
+        rig.core.flip_enabled=True
+        rig.click(0,0)
+        canceled=rig.core.pending
+        self.assertEqual([effect.operation for effect in rig.click(0,1)],['stop'])
+        self.assertFalse(rig.core.complete(canceled.token,True,now=rig.now))
+        self.assertEqual(rig.core.reason,'PICO_Y_STOP')
+        self.assertEqual(rig.core.flip_step,0)
+
     def test_ground_lift_requires_relative_fault_long_x_and_released_controls(self):
         r=Rig(load='held',guided=True,dual=True);r.core.teleop_mode='bimanual_tool'
         r.core.ground_recovery_enabled=True
@@ -568,6 +619,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         methods=[n for n in node.body if getattr(n,'name','') in names]
         module=ast.Module(body=[ast.ClassDef(name='Actual',bases=[],keywords=[],body=methods,decorator_list=[])],type_ignores=[])
         namespace=dict(json=json,math=__import__('math'),time=S(monotonic=lambda:0.),parameters_for=parameters_for,
+            FLIP_STAGES=FLIP_STAGES,
             temporary_capture_refusal=temporary_capture_refusal,
             seconds=lambda stamp:stamp.sec+stamp.nanosec*1e-9,
             joints_at_rest=lambda joints,names,tol:all(abs(v)<=tol for n,v in zip(joints.name,joints.velocity) if n in names),
@@ -1079,6 +1131,54 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await node.prepare_primitive(S(token=1)))
         node.move.assert_not_awaited()
 
+    async def test_impedance_flip_uses_confirmed_hold_at_every_stage(self):
+        from types import SimpleNamespace as S
+        from unittest.mock import Mock, AsyncMock
+        from snowbot_teleop.replay import NAMES
+
+        rig=Rig(guided=True,dual=True)
+        rig.core.teleop_mode='bimanual_tool'
+        rig.core.flip_enabled=True
+        node=self.production('perform')
+        node.control=rig.core
+        node.simulation=False
+        node.execution_mode='impedance'
+        node.names=NAMES
+        node.state=S(instance_id='execution',lease_epoch=4)
+        node.lease=node.stop_request=node.tool_request=None
+        node.handoff_complete=True
+        node.now=lambda:rig.now
+        node.current=Mock()
+        node.event=Mock()
+        node.feedback=lambda:rig.core.feedback
+        node.tool_cfg=dict(reference_kinematics=True,max_reference_error=.15)
+        measured=dict.fromkeys(NAMES,.025)
+        node.reading=lambda:(node.state,measured)
+        node.cancel_tool=AsyncMock()
+        holds=[{'positions':dict.fromkeys(NAMES,value)} for value in (0.,.01,.02)]
+        node.prepare_hold_reference=AsyncMock(side_effect=holds)
+        plans={stage:S(names=NAMES,points=((.01*(index+1),)*16,),duration=1.)
+               for index,stage in enumerate(FLIP_STAGES)}
+        async def plan(intent,feedback):
+            self.assertEqual(feedback,holds[0]['positions'])
+            node.flip_paths=plans
+        async def move(intent,targets,duration,*,replay):
+            self.assertIs(node.primitive_nominal_hold,holds[FLIP_STAGES.index(intent.operation)])
+            self.assertIs(replay,plans[intent.operation])
+            node.state.lease_epoch+=2
+        node.plan_compact_flip=AsyncMock(side_effect=plan)
+        node.move=AsyncMock(side_effect=move)
+        for stage in FLIP_STAGES:
+            intent,=rig.click(0,0)
+            self.assertEqual(intent.operation,stage)
+            await node.perform(intent)
+            rig.step()
+        node.plan_compact_flip.assert_awaited_once()
+        self.assertEqual(node.move.await_count,3)
+        node.cancel_tool.assert_not_awaited()
+        self.assertEqual(rig.core.reason,'FLIP_RETURNED')
+        self.assertTrue(all(value==.025 for value in measured.values()))
+
 class LimitRecoveryRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_short_exit_is_revalidated_before_full_prepare(self):
         from types import SimpleNamespace as S
@@ -1325,6 +1425,7 @@ class PrepareReturnPathTests(unittest.IsolatedAsyncioTestCase):
         from bindu_runtime.stop_evidence import sampled_nominal_reference
         module=types.ModuleType('offline_prepare_move')
         module.__dict__.update(json=json,math=math,time=__import__('time'),uuid=__import__('uuid'),Curve=Curve,State=State,
+            FLIP_STAGES=FLIP_STAGES,
             parameters_for=parameters_for,sampled_nominal_reference=sampled_nominal_reference,Lease=S(Request=lambda **kw:S(**kw)),
             SubmitMotion=S(Request=lambda **kw:S(**kw)),MotionCommand=S,JointTrajectoryPoint=S,Duration=S,
             stamp=lambda value:S(sec=int(value),nanosec=round((value-int(value))*1e9)),
@@ -1404,6 +1505,17 @@ class PrepareReturnPathTests(unittest.IsolatedAsyncioTestCase):
         arrivals=[json.loads(c.args[1]) for c in node.event.call_args_list if c.args[0]=='PICO_ACTUATOR_ARRIVED']
         self.assertEqual(arrivals[0]['arrival_basis'],'measured_and_sampled_nominal')
         self.assertTrue(arrivals[0]['measured_at_goal'])
+
+    async def test_impedance_flip_stream_reauthenticates_hold_and_uses_nominal_arrival(self):
+        node=await self.arrival(operation=FLIP_STAGES[1],error=.025,primitive=True,
+                                tick_period=.005,execution_mode='impedance')
+        self.assertIs(node.prepare_hold_reference.await_args.kwargs['previous'],node.primitive_nominal_hold)
+        commands=[call.args[0].command for call in node.submit.call_async.call_args_list]
+        self.assertAlmostEqual(commands[0].positions[0],.175)
+        self.assertAlmostEqual(commands[-1].positions[0],.2)
+        arrivals=[json.loads(call.args[1]) for call in node.event.call_args_list if call.args[0]=='PICO_ACTUATOR_ARRIVED']
+        self.assertEqual(arrivals[0]['arrival_basis'],'sampled_nominal')
+        self.assertFalse(arrivals[0]['measured_at_goal'])
         self.assertTrue(arrivals[0]['measured_at_rest'])
 
     async def test_configured_prepare_period_and_ttl_reach_real_motion_messages(self):

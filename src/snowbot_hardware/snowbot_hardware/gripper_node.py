@@ -41,11 +41,11 @@ class SnowbotGrippers:
                                       enabled=enabled, require_driver_ack=False,
                                       runtime_parameters=getattr(devices,'runtime_parameters',None))
         self.bind_services()
-        self.publications={side:deque(maxlen=256) for side in SIDES}
         node.create_subscription(String,'gripper/state_trace_request',self.publication_trace,10)
 
     def bind_services(self):
         node = self.node
+        self.publications={side:deque(maxlen=256) for side in SIDES}
         self.state_pub = node.create_publisher(GripperState, 'gripper/state', 10)
         node.create_service(Lease, 'gripper/lease', self.lease)
         node.create_service(GripperControl, 'gripper/control', self.control)

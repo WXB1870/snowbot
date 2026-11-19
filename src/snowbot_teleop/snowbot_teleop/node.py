@@ -21,7 +21,7 @@ from std_srvs.srv import Trigger, SetBool
 from trajectory_msgs.msg import JointTrajectoryPoint
 from builtin_interfaces.msg import Duration
 from bindu_contracts.teleoperation import VRFrame, load_tool_config
-from snowbot_teleop.control import PicoControl, PicoFeedback, PICO_MAPPING, temporary_capture_refusal
+from snowbot_teleop.control import PicoControl, PicoFeedback, FLIP_STAGES, PICO_MAPPING, temporary_capture_refusal
 from bindu_kinematics.bimanual_worker import BimanualWorker
 from bindu_interfaces.msg import VRInput, ExecutionState, MotionCommand, TeleopModeState, RecorderHealth, RuntimeEvent
 from bindu_execution.interpolation import Curve, State
@@ -179,6 +179,16 @@ class PicoNode(RuntimeNode):
         self.ground_recovery_plan=None
         self.ground_recovery_observation=None
         validation_cfg=dict(self.tool_cfg,worker_timeout=self.runtime_parameters['pico']['validation_worker_timeout_s'])
+        self.flip_paths=None
+        self.flip_pool=None
+        self.flip_identity=None
+        if (self.position_contract and not self.unheld_test and
+                self.tool_cfg.get('grasp_reference_source')=='measured_axial' and
+                self.tool_cfg.get('vr_ground_limit',{}).get('tool_id')=='g099-curved' and
+                self.cfg.get('compact_flip')):
+            from bindu_contracts.resources import resource_file
+            self.flip_settings=str(resource_file(self.cfg['compact_flip']))
+            self.control.flip_enabled=True
         recovery=self.cfg.get('prepare_collision_recovery')
         if recovery is not None:
             if not self.position_contract:
@@ -429,7 +439,8 @@ class PicoNode(RuntimeNode):
                 # Ordinary arm handoff must not erase independent trigger edges.
                 # Keep the arm stream fenced and all global gripper stops intact.
                 gripper_frame=copy(projected)
-                gripper_frame.stop=(m.stop or self.control.phase in ('checking','locked') or
+                gripper_frame.stop=(m.stop or self.control.phase in ('checking','locked','flipping','flip_wait') or
+                    self.control.reason=='FLIP_RELEASED' and self.control.pending is not None or
                     self.control.fault_active or bool(self.control.stop_failure or self.control.recovery_required))
                 self.gripper_projected.publish(gripper_frame)
         self.projected_publish_s=time.monotonic()-publish_started
@@ -750,6 +761,32 @@ class PicoNode(RuntimeNode):
             self.event('GROUND_RECOVERY_STEP_COMPLETE',json.dumps(status))
         finally:self.ground_recovery_plan=None
 
+    async def plan_compact_flip(self,intent,feedback):
+        from concurrent.futures import ProcessPoolExecutor
+        from multiprocessing import get_context
+        from snowbot_teleop.compact_flip import plan_flip
+        from snowbot_teleop.replay import Replay
+
+        if self.flip_pool is None:
+            self.flip_pool=ProcessPoolExecutor(max_workers=1,mp_context=get_context('spawn'))
+        future=self.flip_pool.submit(plan_flip,self.flip_settings,self.tool_cfg,self.profile,feedback,self.names)
+        try:
+            deadline=time.monotonic()+parameters_for(self,'pico')['validation_worker_timeout_s']
+            while not future.done():
+                self.current(intent)
+                if time.monotonic()>=deadline:raise RuntimeError('FLIP_PLANNER_TIMEOUT')
+                await self.pause()
+            result=future.result()
+        finally:
+            if not future.done():future.cancel()
+        prepare,flip=(Replay(tuple(times),tuple(map(tuple,points)),self.names,'g099-curved','',1.)
+                      for times,points in result)
+        times=tuple(flip.duration-t for t in reversed(flip.times))
+        times+=tuple(flip.duration+prepare.duration-t for t in reversed(prepare.times[:-1]))
+        returned=Replay(times,
+                        flip.points[::-1]+prepare.points[-2::-1],self.names,flip.tool_id,'',1.)
+        self.flip_paths={FLIP_STAGES[0]:prepare,FLIP_STAGES[1]:flip,FLIP_STAGES[2]:returned}
+
     def accept_ground_observation(self,value):
         initial=self.ground_recovery_plan['initial'];cfg=self.tool_cfg['ground_recovery']
         if (value['relative_position_error_m']>initial['relative_position_error_m']+cfg['relative_position_margin_m'] or
@@ -869,7 +906,9 @@ class PicoNode(RuntimeNode):
                 if nominal_arrival:
                     held=await self.prepare_hold_reference(intent,lease=lease,previous=self.primitive_nominal_hold)
                     anchor=held['positions']
-                if tuple(self.names)!=replay.names or max(abs(anchor[n]-x) for n,x in zip(self.names,replay.points[0]))>.01:
+                tolerance=(self.profile.feedback_tolerances['joint_position']
+                           if intent.operation in FLIP_STAGES and not nominal_arrival else .01)
+                if tuple(self.names)!=replay.names or max(abs(anchor[n]-x) for n,x in zip(self.names,replay.points[0]))>tolerance:
                     raise RuntimeError('PREPARE_STATE_CHANGED')
             elif getattr(self,'primitive_library',None) and intent.operation=='prepare':
                 travel=max(abs(end[i]-start[n]) for i,n in enumerate(self.names) if n.startswith('body_joint_'))
@@ -1333,10 +1372,40 @@ class PicoNode(RuntimeNode):
         ok=False;reason='';read_only=False;rejected=False;canceled=False;stopped_failure=False
         try:
             if intent.operation=='recover':await self.recover(intent)
-            else:await self.cancel_tool()
+            elif (intent.operation not in FLIP_STAGES or not self.handoff_complete or
+                    self.stop_request is not None or self.tool_request is not None or self.lease is not None):
+                await self.cancel_tool()
             self.current(intent)
-            read_only=intent.operation in ('prepare','confirm_tool','follow','select_mode')
-            if intent.operation=='prepare':
+            read_only=intent.operation in ('prepare','confirm_tool','follow','select_mode',*FLIP_STAGES)
+            if intent.operation not in FLIP_STAGES[1:]:
+                self.flip_paths=None
+            if intent.operation in FLIP_STAGES:
+                state,measured=self.reading()
+                identity=(state.instance_id,state.lease_epoch)
+                if intent.operation==FLIP_STAGES[0]:
+                    self.flip_identity=identity
+                elif self.flip_identity!=identity:
+                    raise RuntimeError('FLIP_EXECUTION_CHANGED')
+                if self.execution_mode=='impedance':
+                    from snowbot_teleop.replay import replay_follow_limits
+                    self.primitive_nominal_hold=await self.prepare_hold_reference(intent)
+                    anchor=self.primitive_nominal_hold['positions']
+                    limits=replay_follow_limits(self.tool_cfg,'impedance')
+                    if any(abs(measured[name]-anchor[name])>limits[name] for name in self.names):
+                        raise RuntimeError('REPLAY_TRACKING_ERROR')
+                    measured=measured | anchor
+                if intent.operation==FLIP_STAGES[0]:
+                    await self.plan_compact_flip(intent,measured)
+                self.current(intent)
+                state,_=self.reading()
+                if self.flip_identity!=(state.instance_id,state.lease_epoch):
+                    raise RuntimeError('FLIP_EXECUTION_CHANGED')
+                plan=self.flip_paths[intent.operation]
+                read_only=False
+                await self.move(intent,dict(zip(plan.names,plan.points[-1])),plan.duration,replay=plan)
+                self.flip_identity=(self.state.instance_id,self.state.lease_epoch)
+                if intent.operation==FLIP_STAGES[2]:self.flip_paths=None
+            elif intent.operation=='prepare':
                 # An explicit A target takes precedence over the library home.
                 if not self.position_contract and self.control.load!='empty':raise RuntimeError('PICO_PREPARE_REQUIRES_EMPTY')
                 if getattr(self,'primitive_library',None) and not self.cfg.get('prepare_positions_rad'):
@@ -1436,13 +1505,17 @@ class PicoNode(RuntimeNode):
                 reason+=':'+type(stop_error).__name__+':'+str(stop_error)
         except Exception as exc:
             reason=type(exc).__name__+':'+str(exc)
+            if intent.operation in FLIP_STAGES:
+                self.flip_paths=None
+                if read_only:reason='FLIP_PRECHECK:'+reason
             capture_not_ready=(intent.operation=='follow' and
                 self.tool_result is not None and self.tool_result.done() and
                 str(exc)==self.tool_result.result().result.code and
                 temporary_capture_refusal(self.tool_result.result().result.code,
                     self.tool_result.result().result.accepted_commands))
             try:
-                if intent.operation!='recover':await self.cancel_tool()
+                if intent.operation!='recover' and not (read_only and intent.operation in FLIP_STAGES):
+                    await self.cancel_tool()
                 rejected=read_only
                 stopped_failure=(capture_not_ready or (intent.operation=='prepare' and
                     reason.startswith('RuntimeError:PICO_ACTUATOR_FEEDBACK_TIMEOUT:')))
@@ -1608,6 +1681,7 @@ class PicoNode(RuntimeNode):
             self.base.close()
         self.validator.close()
         return super().destroy_node()
+        if self.flip_pool is not None:self.flip_pool.shutdown(wait=False,cancel_futures=True)
 
 
 def main():

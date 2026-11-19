@@ -10,6 +10,7 @@ import numpy as np
 from bindu_teleoperation.vr.mapping import pose_matrix
 
 PICO_MAPPING = 'pico_snowbot_v1'
+FLIP_STAGES = ('flip_prepare', 'flip_dump', 'flip_return')
 
 
 def temporary_capture_refusal(code, accepted_commands):
@@ -109,6 +110,8 @@ class PicoControl:
         self.collision_return_enabled = False
         self.ground_recovery_enabled = False
         self.ground_recovery_since = None
+        self.flip_enabled = False
+        self.flip_step = 0
 
     def collision_return_candidate(self):
         return (self.collision_return_enabled and self.phase=='locked' and self.fault_active and
@@ -132,6 +135,8 @@ class PicoControl:
         self.phase, self.reason, self.changed_at = 'load_check', 'CONFIRM_SUPPORT_THEN_B', now
 
     def emit(self, operation, value=None):
+        if operation not in FLIP_STAGES:
+            self.flip_step = 0
         self.generation += 1
         intent = PicoIntent(self.generation,operation,value)
         self.pending = intent
@@ -230,11 +235,13 @@ class PicoControl:
 
     def tick(self, now):
         if self.phase!='checking' and self.source and not 0 <= now-self.stamp <= self.max_age:
-            if (self.guided_loading and self.phase in ('standby','tool_standby','load_check') and
+            if (self.guided_loading and self.phase in ('standby','tool_standby','flip_wait','load_check') and
                     not self.pending and self.rest(now)):
                 # There is no active command to cancel. Require a new released
                 # input baseline, while keeping the operator's workflow step.
                 self.idle_input_lost = True
+                self.flip_step = 0
+                if self.phase=='flip_wait':self.phase,self.reason='tool_standby','FLIP_CANCELED'
                 self.previous = None
                 self.armed = [False]*8
                 self.squeeze_released = [False,False]
@@ -297,11 +304,13 @@ class PicoControl:
             self.source,self.seq,self.previous=left.source_id,-1,None
             self.armed=[False]*8;self.squeeze_released=[False,False];self.clutch_counts=None
             self.a_since=None
+            self.flip_step=0
             if old:
                 self.load='unknown';self.supported=False
                 self.load_source='unknown'
                 if idle_reconnect:
                     # A new controller starts with its own released-button baseline.
+                    if self.phase=='flip_wait':self.phase='tool_standby'
                     self.reason = 'READY_FOR_OPERATOR'
                 else:
                     self.lock('PICO_CONNECTION_CHANGED',now)
@@ -422,6 +431,18 @@ class PicoControl:
                                    f.trigger>=self.settings['trigger_release_threshold'] for f in pair):
                 self.lock('GROUND_RECOVERY_OPERATOR_RELEASED',now)
             return
+        if self.phase in ('flipping','flip_wait'):
+            interrupted=(any(clutch_changed) or any(states[index] for index in (3,4,5,7)) or
+                         any(frame.grip>=self.settings['grip_release_threshold'] for frame in pair))
+            if self.phase=='flipping':
+                if interrupted:
+                    self.phase,self.reason='standby','FLIP_RELEASED'
+                    self.squeeze_released=[False,False]
+                    self.emit('stop')
+                return
+            if interrupted:
+                self.flip_step=0
+                self.phase,self.reason='tool_standby','FLIP_CANCELED'
         if self.phase=='gripper_control' and (any(f.grip>=self.settings['grip_release_threshold'] for f in pair) or any(clutch_changed)):
             self.phase,self.reason='standby','GRIPPER_REQUIRES_STOP_AND_RELEASED_SQUEEZE'
             self.manual_targets=[None,None]
@@ -522,7 +543,12 @@ class PicoControl:
             if desired!=self.virtual:
                 self.phase='switching';self.emit('switch_grasp',desired)
             return
-        if self.phase in ('standby','tool_standby'):
+        if self.phase in ('standby','tool_standby','flip_wait'):
+            if self.flip_enabled and not independent and presses[0] and not any(states[index] for index in (3,4,5,7)):
+                if self.rest(now) and all(frame.grip<self.settings['grip_release_threshold'] for frame in pair):
+                    self.phase,self.reason='flipping',FLIP_STAGES[self.flip_step].upper()
+                    self.emit(FLIP_STAGES[self.flip_step])
+                return
             if self.dual_modes:
                 if presses[5]:
                     if not self.rest(now) or not all(f.grip<self.settings['grip_release_threshold'] for f in pair):
@@ -626,6 +652,7 @@ class PicoControl:
                 self.record_fault(reason or 'PICO_OPERATION_FAILED', now,
                                   kind='stop' if operation=='stop' else 'fault')
             self.phase,self.reason='standby' if retry else 'locked',reason or 'PICO_OPERATION_FAILED'
+            self.flip_step=0
             self.squeeze_released=[False,False]
             self.a_since=None
             self.prepare_blocked=True
@@ -635,6 +662,11 @@ class PicoControl:
             if self.reason=='GRIPPER_CONTROL_EXIT_REQUESTED':
                 self.reason='GRIPPER_CONTROL_EXITED'
             # Other latched reasons remain; stopping never starts another action.
+        elif operation in FLIP_STAGES:
+            self.flip_step=(FLIP_STAGES.index(operation)+1)%len(FLIP_STAGES)
+            self.phase='flip_wait' if self.flip_step else 'tool_standby'
+            self.reason=('FLIP_RETURNED','FLIP_READY','FLIP_DUMPED')[self.flip_step]
+            self.squeeze_released=[False,False]
         elif operation=='prepare':
             self.phase,self.reason='standby','PREPARED'
         elif operation=='manual_grippers':
@@ -705,6 +737,7 @@ class PicoControl:
                     recovery_required=self.recovery_required,
                     collision_return_candidate=self.collision_return_candidate(),
                     ground_recovery_candidate=self.ground_recovery_candidate(),
+                    flip_step=self.flip_step,
                     teleop_mode=self.teleop_mode,dual_modes=self.dual_modes,
                     mode_target=self.pending.value if self.pending and self.pending.operation=='select_mode' else None,
                     source_id=self.source,load_state=self.load,load_source=self.load_source,external_support=self.supported,
@@ -737,6 +770,15 @@ class PicoControl:
 
 def loading_guide(view, modes):
     """One operator instruction shared by the headset and computer view."""
+    if view['phase']=='flipping':
+        title={'FLIP_PREPARE':'正在衔接翻铲准备位','FLIP_DUMP':'正在翻铲','FLIP_RETURN':'正在回到原铲姿'}
+        return dict(title=title[view['reason']],detail='Y 取消',key='Y',step='flipping')
+    if view['phase']=='flip_wait':
+        title='准备位已到' if view['flip_step']==1 else '翻铲完成'
+        detail='再按 X 翻铲' if view['flip_step']==1 else '再按 X 回到原铲姿'
+        return dict(title=title,detail=detail+'；也可重新握合接管',key='X',step='flip_wait')
+    if view['phase']=='standby' and view['reason'].startswith('FLIP_PRECHECK:'):
+        return dict(title='当前姿态不能衔接翻铲',detail='重新握合调整铲姿，再松握按 X',key='握',step='flip_rejected')
     if view.get('phase')=='locked' and view.get('reason','').startswith('RECOVERY_BLOCKED:'):
         return dict(title='恢复仍被阻止',detail=view['reason'].split(':',1)[1]+'；条件解除后重新按右手 B',key='B',step='recovery_blocked')
     if view.get('phase')=='locked' and view.get('reason') in ('RECOVERY_WAIT_OPERATION','RECOVERY_RELEASE_CONTROLS','RECOVERY_CHECK'):

@@ -1,0 +1,167 @@
+"""Small held-shovel paths generated from the current two-hand grasp."""
+from functools import lru_cache
+import json
+from pathlib import Path
+
+import numpy as np
+
+
+@lru_cache(maxsize=1)
+def geometry(settings_path, urdf):
+    import pinocchio as pin
+    from bindu_kinematics.tool_geometry import make_collision_checker
+
+    settings_path = Path(settings_path)
+    recipe = json.loads(settings_path.read_text())
+    mount = np.asarray(recipe.pop('left_to_tool')).reshape(4, 4)
+    recipe['d_handle_urdf'] = str(settings_path.with_name(recipe['d_handle_urdf']))
+    display = Path(urdf).with_name('snowbot_display.urdf')
+    checker = make_collision_checker(display, recipe, conservative_convex=True, validation_only=True)
+    model = pin.buildModelFromUrdf(str(display))
+    data = model.createData()
+    names = tuple(str(name) for name in model.names[1:])
+    frame_ids = {str(frame.name): index for index, frame in enumerate(model.frames)}
+    indices = [model.joints[model.getJointId(name)].idx_q for name in names]
+
+    def fk(joints, frames):
+        positions = pin.neutral(model)
+        positions[indices] = [joints[name] for name in names]
+        pin.framesForwardKinematics(model, data, positions)
+        return [data.oMf[frame_ids[frame]].homogeneous.copy() for frame in frames]
+
+    return mount, recipe, checker, fk, names
+
+
+def plan_flip(settings_path, config, profile, measured, names):
+    from bindu_kinematics.bimanual import dual_grip_basis
+    from scipy.interpolate import CubicSpline
+    from scipy.optimize import least_squares
+    from scipy.spatial.transform import Rotation, Slerp
+
+    mount, recipe, check, fk, model_names = geometry(settings_path, config['urdf'])
+    ref_names = recipe['reference_joint_names']
+    indices = [names.index(name) for name in ref_names]
+    proximal = [names.index(name) for name in ref_names if name.startswith('body_') or int(name.rsplit('_', 1)[1]) <= 4]
+    start = np.array([measured[name] for name in names])
+    lower, upper = np.array([profile.limits[name] for name in names]).T
+    frames = (config['left_frame'], config['right_frame'])
+    fixed = {name: measured[name] for name in model_names}
+    right_grasp = config['right_axial_grasp']
+    right_axis = np.asarray(config['right_to_tool']).reshape(4, 4)[:3, :3] @ right_grasp['axis_in_tool']
+    right_point = np.r_[right_grasp['grip_in_right_flange_m'], 1.]
+    left_grasp = config.get('left_axial_grasp', {})
+    left_point = np.r_[left_grasp.get('grip_in_left_flange_m', recipe['grip_offset_m']), 1.]
+    # The D crossbar is the CAD tool's Y axis, including for older captures.
+    left_axis = np.asarray(left_grasp.get('axis_in_left_flange', mount[:3, 1]))
+    tool_basis = dual_grip_basis(np.asarray(recipe['shaft_axis_in_tool']), np.array([0., 1., 0.]))
+    left_grip_in_tool = np.asarray(recipe['left_grip_in_tool_m'])
+    center = np.r_[recipe['pan_center_m'], 1.]
+    vr_mount = np.asarray(config['left_to_tool']).reshape(4, 4)
+    ground = config['vr_ground_limit']
+    points = (np.c_[ground['points_in_tool_m'], np.ones(len(ground['points_in_tool_m']))]
+              @ (np.linalg.inv(mount) @ vr_mount).T)[:, :3]
+    floor = recipe['ground']['z_in_base_m'] + max(0., -ground['max_penetration_m'])
+    caps = np.array([[getattr(profile, field)(name) for name in names]
+                     for field in ('speed', 'acceleration', 'jerk')])
+
+    def state(values):
+        joints = fixed | dict(zip(names, values))
+        left, right = fk(joints, frames)
+        handle = left[:3, :3] @ left_axis
+        shaft = right[:3, :3] @ right_axis
+        rotation = dual_grip_basis(shaft, handle) @ tool_basis.T
+        origin = (left @ left_point)[:3] - rotation @ left_grip_in_tool
+        tool = np.eye(4)
+        tool[:3, :3], tool[:3, 3] = rotation, origin
+        # In tool coordinates, these retain the grip spacing and included axis angle.
+        return tool, rotation.T @ ((right @ right_point)[:3] - origin), rotation.T @ handle, joints
+
+    if np.any(start < lower) or np.any(start > upper):
+        raise ValueError('FLIP_START_JOINT_LIMIT')
+    initial, grasp_point, grasp_axis, _ = state(start)
+    right_center = (grasp_point - recipe['shaft_reference_in_tool_m']) @ recipe['shaft_axis_in_tool']
+    check.set_contact_centers({link: right_center for link in recipe['shaft_contacts']})
+
+    def height(tool):
+        return min(points @ tool[2, :3] + tool[2, 3])
+
+    def solve(previous, target, posture):
+        values = previous.copy()
+
+        def residual(moving):
+            values[indices] = moving
+            tool, point, axis, _ = state(values)
+            return np.r_[210 * (point - grasp_point), 55 * (axis - grasp_axis),
+                         55 * Rotation.from_matrix(target[:3, :3].T @ tool[:3, :3]).as_rotvec(),
+                         210 * ((tool @ center)[:3] - (target @ center)[:3]),
+                         .75 * (values[proximal] - posture[proximal]), .25 * (moving - previous[indices]),
+                         .16 * (moving - posture[indices]),
+                         np.maximum(0., np.deg2rad(8) - np.minimum(moving - lower[indices], upper[indices] - moving))]
+
+        values[indices] = least_squares(residual, previous[indices], bounds=(lower[indices], upper[indices]),
+                                        max_nfev=45, ftol=2e-6, xtol=2e-6).x
+        return values
+
+    def sample(knots, minimum_height, minimum_seconds=1.):
+        spline = CubicSpline(np.linspace(0., 1., len(knots)), knots)
+        progress = np.linspace(0., 1., 501)
+        eased = progress**3 * (10 + progress * (-15 + 6 * progress))
+        first = 30 * progress**2 * (1 - progress)**2
+        second = 60 * progress * (1 - progress) * (1 - 2 * progress)
+        third = 60 * (1 - 6 * progress + 6 * progress**2)
+        tangent, curvature, change = (spline(eased, order) for order in (1, 2, 3))
+        derivatives = (tangent * first[:, None],
+                       curvature * first[:, None]**2 + tangent * second[:, None],
+                       change * first[:, None]**3 + 3 * curvature * (first * second)[:, None] + tangent * third[:, None])
+        duration = max(minimum_seconds, 1.23 * max(np.max(abs(data) / limit)**(1 / order)
+                                      for order, (data, limit) in enumerate(zip(derivatives, caps), 1)))
+        count = int(np.ceil(duration / .01))
+        times = np.linspace(0., duration, count + 1)
+        phase = times / duration
+        positions = spline(phase**3 * (10 + phase * (-15 + 6 * phase)))
+        positions[0], positions[-1] = knots[0], knots[-1]
+        if np.any(positions < lower - 1e-12) or np.any(positions > upper + 1e-12):
+            raise ValueError('FLIP_JOINT_LIMIT')
+        positions = np.clip(positions, lower, upper)
+        samples = []
+        for stamp, values in zip(times, positions):
+            tool, point, axis, joints = state(values)
+            if (np.linalg.norm(point - grasp_point) > config['grasp_position_tolerance_m'] or
+                    np.arccos(np.clip(axis @ grasp_axis, -1., 1.)) > config['grasp_rotation_tolerance_rad']):
+                raise ValueError('FLIP_GRASP_CHANGED')
+            if height(tool) < minimum_height - 1e-6:
+                raise ValueError('FLIP_GROUND_CLEARANCE')
+            samples.append(dict(t=float(stamp), q=joints, tool=tool))
+        check(samples)
+        return times.tolist(), positions.tolist()
+
+    # The moderate demonstration supplies a tool path and soft posture preferences.
+    # Every waypoint is solved against the grip measured when the operator presses X.
+    references = np.tile(start, (len(recipe['dump_reference_rad']), 1))
+    references[:, indices] = recipe['dump_reference_rad']
+    targets = [state(reference)[0] for reference in references]
+    ready = targets[0]
+    orientations = Slerp([0., 1.], Rotation.from_matrix([initial[:3, :3], ready[:3, :3]]))
+    start_center, ready_center = (initial @ center)[:3], (ready @ center)[:3]
+    preparation = [start]
+    for fraction in np.linspace(0., 1., 15)[1:]:
+        target = np.eye(4)
+        target[:3, :3] = orientations(fraction).as_matrix()
+        pan = (1 - fraction) * start_center + fraction * ready_center
+        target[:3, 3] = pan - target[:3, :3] @ center[:3]
+        posture = (1 - fraction) * start + fraction * references[0]
+        preparation.append(solve(preparation[-1], target, posture))
+
+    def require_arrival(values, target):
+        tool = state(values)[0]
+        if (np.linalg.norm((tool @ center)[:3] - (target @ center)[:3]) > config['grasp_position_tolerance_m']
+                or Rotation.from_matrix(target[:3, :3].T @ tool[:3, :3]).magnitude() > config['grasp_rotation_tolerance_rad']):
+            raise ValueError('FLIP_POSE_UNREACHABLE')
+
+    require_arrival(preparation[-1], ready)
+    prepared = sample(preparation, min(height(initial), floor))
+    dump = [preparation[-1]]
+    for target, posture in zip(targets[1:], references[1:]):
+        dump.append(solve(dump[-1], target, posture))
+    require_arrival(dump[-1], targets[-1])
+    return prepared, sample(dump, floor, recipe['dump_seconds'])

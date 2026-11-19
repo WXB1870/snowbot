@@ -1,0 +1,58 @@
+<robot name="g099_compact_handle">
+  <link name="shovel_tool">
+    <collision name="d_handle_crossbar">
+      <origin xyz="-0.3398535112 -0.025 1.150869059" rpy="-1.570796327 -1.570796327 0" />
+      <geometry>
+        <cylinder radius="0.018" length="0.22" />
+      </geometry>
+    </collision>
+    <collision name="d_handle_minus_0">
+      <origin xyz="-0.3363133704 -0.1374375 1.13888084" rpy="-2.949009376 0.2871408106 3.141592654" />
+      <geometry>
+        <cylinder radius="0.012" length="0.02547087798" />
+      </geometry>
+    </collision>
+    <collision name="d_handle_minus_1">
+      <origin xyz="-0.3249849201 -0.1334375 1.100518538" rpy="2.911642381 0.2871408106 3.141592654" />
+      <geometry>
+        <cylinder radius="0.012" length="0.05648686241" />
+      </geometry>
+    </collision>
+    <collision name="d_handle_minus_2">
+      <origin xyz="-0.3072842163 -0.106625 1.040577441" rpy="2.894321909 -0.5455468006 1.570796327" />
+      <geometry>
+        <cylinder radius="0.012" length="0.08099729934" />
+      </geometry>
+    </collision>
+    <collision name="d_handle_minus_3">
+      <origin xyz="-0.2902915408 -0.043125 0.9830339879" rpy="2.99907159 -1.063377062 1.570796327" />
+      <geometry>
+        <cylinder radius="0.012" length="0.09969484691" />
+      </geometry>
+    </collision>
+    <collision name="d_handle_plus_0">
+      <origin xyz="-0.3363133704 0.0905625 1.13888084" rpy="2.879866463 -0.4344328233 1.570796327" />
+      <geometry>
+        <cylinder radius="0.012" length="0.02736358209" />
+      </geometry>
+    </collision>
+    <collision name="d_handle_plus_1">
+      <origin xyz="-0.3249849201 0.0965625 1.100518538" rpy="3.125684905 0.2871408106 3.141592654" />
+      <geometry>
+        <cylinder radius="0.012" length="0.05500695979" />
+      </geometry>
+    </collision>
+    <collision name="d_handle_plus_2">
+      <origin xyz="-0.3072842163 0.085375 1.040577441" rpy="2.869473071 0.3333945742 1.570796327" />
+      <geometry>
+        <cylinder radius="0.012" length="0.07376016879" />
+      </geometry>
+    </collision>
+    <collision name="d_handle_plus_3">
+      <origin xyz="-0.2902915408 0.036875 0.9830339879" rpy="2.981989567 0.9942745417 1.570796327" />
+      <geometry>
+        <cylinder radius="0.012" length="0.08910141694" />
+      </geometry>
+    </collision>
+  </link>
+</robot>

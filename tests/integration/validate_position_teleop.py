@@ -83,7 +83,7 @@ def websocket_input(port, source, stop, errors):
         if not stop.is_set():errors.append(type(exc).__name__+':'+str(exc))
 
 
-def scenario(out, mode, websocket=False, ordinary=False, physics=False, replay=None, collision_recovery=False, prepare_return=None, stop_boundary=False):
+def scenario(out, mode, websocket=False, ordinary=False, physics=False, replay=None, collision_recovery=False, prepare_return=None, stop_boundary=False, compact_flip=False):
     token=uuid.uuid4().hex[:8];ns='/position_'+token;vendor='/fixture_'+token
     node=rclpy.create_node('position_fixture_'+token)
     states=[];views=[];accepted=[];grippers={};packets=[]
@@ -201,7 +201,8 @@ def scenario(out, mode, websocket=False, ordinary=False, physics=False, replay=N
     try:
         wait(lambda:states and views and time.time()-seconds(states[-1].feedback_stamp)<.2 and
              len(grippers)==2 and all(g.feedback_valid for g in grippers.values()),60. if physics else 40.)
-        start_observer()
+        if not compact_flip:
+            start_observer()
         pump(2.)  # Discover every reader before connecting the test hands, on either backend.
         source['stream']=True
         wait(lambda:states and states[-1].feedback_stamp.sec>0 and views and
@@ -215,6 +216,56 @@ def scenario(out, mode, websocket=False, ordinary=False, physics=False, replay=N
         assert views[-1]['capabilities']['axial_grasp'] is False
         checks.append('same feedback contract, no startup commands, continuous measured axial grasp capability explicit')
         pump(.3)
+        if compact_flip:
+            from bindu_contracts.profile import Profile
+            profile=Profile.load(CFG/'model/snowbot_real_position.json')
+            tolerance=profile.feedback_tolerances['joint_position']
+            def position():
+                return dict(zip(states[-1].joints.name,states[-1].joints.position))
+            def done(reason):
+                wait(lambda:views[-1]['reason']==reason and views[-1]['pending'] is None and
+                     not states[-1].lease_active and not states[-1].stop_failures,40.)
+            def capture(start):
+                feedback=states[start:]
+                origin=seconds(feedback[0].feedback_stamp)
+                return [dict(t=seconds(state.feedback_stamp)-origin,
+                             q=dict(zip(state.joints.name,state.joints.position))) for state in feedback]
+            def regrip():
+                source['grip']=1.;phase('following')
+                first=len(accepted)
+                set_delta(source['delta']+.003)
+                wait(lambda:states[-1].lease_active and len(accepted)>first,10.)
+                source['grip']=0.;phase('tool_standby')
+                wait(lambda:not states[-1].lease_active and views[-1]['stop_confirmed'])
+            before=position()
+            first=len(states)-1
+            click(0,0);done('FLIP_READY')
+            prepare=capture(first)
+            first=len(states)-1
+            click(0,0);done('FLIP_DUMPED')
+            flip=capture(first)
+            tipped=position()
+            assert any(abs(tipped[name]-before[name])>tolerance for name in profile.groups['left_arm'])
+            first=len(states)-1
+            click(0,0);done('FLIP_RETURNED')
+            (out/'compact-flip-feedback.json').write_text(json.dumps(
+                dict(prepare=prepare,flip=flip,returned=capture(first))))
+            returned=position()
+            assert all(abs(returned[name]-before[name])<=tolerance for name in profile.limits)
+            checks.append('three fresh X presses reach preparation, flip and measured return without retained lease')
+            regrip()
+            assert views[-1]['flip_step']==0
+            checks.append('a fresh regrip after X return moves under ordinary tool following and releases its lease')
+            click(0,0);done('FLIP_READY')
+            first=len(accepted)
+            click(0,0)
+            wait(lambda:any(cmd.task_id=='pico_flip_dump' for cmd in accepted[first:]),10.)
+            click(0,1);done('PICO_Y_STOP')
+            click(1,1);phase('standby')
+            regrip()
+            assert not states[-1].stop_failures and views[-1]['flip_step']==0
+            checks.append('Y cancels an active flip; B and a fresh regrip return to ordinary tool following')
+            return dict(mode=mode,checks=checks,accepted=len(accepted))
         if prepare_return:
             expected_mode='independent_arms' if ordinary else 'bimanual_tool'
             assert views[-1]['load_state']=='unknown' and views[-1]['teleop_mode']==expected_mode
@@ -661,10 +712,15 @@ def main():
     p.add_argument('--prepare-return',type=Path,nargs='?',const=ROOT/'tests/config/teleoperation/snowbot_prepare_offset.json',
                    help='Recorded measured joint map: test unknown/held A return, cancel and repeat in either mode')
     p.add_argument('--stop-boundary',action='store_true',help='With physics and a boundary --prepare-return fixture: cancel A immediately and verify the out-of-limit measured hold')
+    p.add_argument('--compact-flip',type=Path,help='Measured start joint map for the isolated X/Y flip workflow')
     p.add_argument('--until',type=float,help='Freeze recorded inputs/events at this UNIX timestamp')
     p.add_argument('--clock',choices=('client','received'),default='client')
     p.add_argument('--runs',type=int,default=1)
     args=p.parse_args()
+    if args.compact_flip and (args.prepare_return or args.collision_recovery or args.replay_log or args.stop_boundary or
+                             args.teleop_mode!='tool'):
+        p.error('--compact-flip requires --teleop-mode tool and no other fixture')
+    if args.compact_flip:args.prepare_return=args.compact_flip
     prepare_return=json.loads(args.prepare_return.read_text()) if args.prepare_return else None
     if prepare_return:prepare_return=prepare_return.get('feedback',prepare_return)
     if args.prepare_return and (args.collision_recovery or args.replay_log):p.error('--prepare-return cannot combine with recovery/replay')
@@ -695,7 +751,8 @@ def main():
                 for ordinary in ((True,False) if args.teleop_mode=='both' else (args.teleop_mode=='ordinary',)):
                     out=args.output/(('ordinary-' if ordinary else 'tool-')+m+('' if args.runs==1 else f'-{run:02}'));out.mkdir()
                     case=scenario(out,m,args.websocket_input,ordinary,physics=args.physics,replay=replay,
-                                  collision_recovery=args.collision_recovery,prepare_return=prepare_return,stop_boundary=args.stop_boundary);result.append(case)
+                                  collision_recovery=args.collision_recovery,prepare_return=prepare_return,
+                                  stop_boundary=args.stop_boundary,compact_flip=bool(args.compact_flip));result.append(case)
                     (out/'verification.json').write_text(json.dumps(case,indent=2))
                     print(out.name+': '+str(len(case['checks']))+' checks passed',flush=True)
         (args.output/'verification.json').write_text(json.dumps(result,indent=2));print(json.dumps(result,indent=2))
