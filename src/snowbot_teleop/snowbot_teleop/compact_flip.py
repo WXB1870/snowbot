@@ -35,7 +35,7 @@ def geometry(settings_path, urdf):
 
 def plan_flip(settings_path, config, profile, measured, names):
     from bindu_kinematics.bimanual import dual_grip_basis
-    from scipy.interpolate import CubicSpline
+    from scipy.interpolate import make_interp_spline
     from scipy.optimize import least_squares
     from scipy.spatial.transform import Rotation, Slerp
 
@@ -112,33 +112,36 @@ def plan_flip(settings_path, config, profile, measured, names):
                                         max_nfev=45, ftol=2e-6, xtol=2e-6).x
         return values
 
-    def sample(knots, minimum_height, minimum_seconds=1.):
-        spline = CubicSpline(np.linspace(0., 1., len(knots)), knots)
-        progress = np.linspace(0., 1., 501)
-        eased = progress**3 * (10 + progress * (-15 + 6 * progress))
-        first = 30 * progress**2 * (1 - progress)**2
-        second = 60 * progress * (1 - progress) * (1 - 2 * progress)
-        third = 60 * (1 - 6 * progress + 6 * progress**2)
-        tangent, curvature, change = (spline(eased, order) for order in (1, 2, 3))
-        derivatives = (tangent * first[:, None],
-                       curvature * first[:, None]**2 + tangent * second[:, None],
-                       change * first[:, None]**3 + 3 * curvature * (first * second)[:, None] + tangent * third[:, None])
+    def sample(knots, dump_start):
+        # Give larger joint moves more time and keep nearby knots from clustering.
+        spacing = np.max(np.abs(np.diff(knots, axis=0)) / caps[0], axis=1)
+        path_progress = np.r_[0., np.cumsum(spacing + np.mean(spacing))]
+        path_progress /= path_progress[-1]
+        # Impose rest only at the outer endpoints of the full motion.
+        boundary = [(1, np.zeros(len(names))), (2, np.zeros(len(names)))]
+        spline = make_interp_spline(path_progress, knots, k=5, bc_type=(boundary, boundary))
+        join = path_progress[dump_start]
+        minimum_seconds = max(1. / join, recipe['dump_seconds'] / (1. - join))
+        progress = np.union1d(np.linspace(0., 1., 501), path_progress)
+        derivatives = [spline(progress, order) for order in (1, 2, 3)]
         duration = max(minimum_seconds, 1.23 * max(np.max(abs(data) / limit)**(1 / order)
                                       for order, (data, limit) in enumerate(zip(derivatives, caps), 1)))
         count = int(np.ceil(duration / .01))
-        times = np.linspace(0., duration, count + 1)
-        phase = times / duration
-        positions = spline(phase**3 * (10 + phase * (-15 + 6 * phase)))
+        join_time = join * duration
+        times = np.union1d(np.linspace(0., duration, count + 1), [join_time])
+        positions = spline(times / duration)
         positions[0], positions[-1] = knots[0], knots[-1]
         if np.any(positions < lower - 1e-12) or np.any(positions > upper + 1e-12):
             raise ValueError('FLIP_JOINT_LIMIT')
         positions = np.clip(positions, lower, upper)
         samples = []
+        initial_floor = min(height(initial), floor)
         for stamp, values in zip(times, positions):
             tool, point, axis = state(values)
             if (np.linalg.norm(point - grasp_point) > config['grasp_position_tolerance_m'] or
                     np.arccos(np.clip(axis @ grasp_axis, -1., 1.)) > config['grasp_rotation_tolerance_rad']):
                 raise ValueError('FLIP_GRASP_CHANGED')
+            minimum_height = floor if stamp >= join_time else initial_floor
             if height(tool) < minimum_height - 1e-6:
                 raise ValueError('FLIP_GROUND_CLEARANCE')
             samples.append(dict(t=float(stamp), q=fixed | dict(zip(names, values)), tool=tool))
@@ -164,14 +167,14 @@ def plan_flip(settings_path, config, profile, measured, names):
             target[:3, 3] += (rotation - target[:3, :3]) @ center[:3]
     orientations = Slerp([0., 1.], Rotation.from_matrix([initial[:3, :3], ready[:3, :3]]))
     start_center, ready_center = (initial @ center)[:3], (ready @ center)[:3]
-    preparation = [start]
+    knots = [start]
     for fraction in np.linspace(0., 1., 15)[1:]:
         target = np.eye(4)
         target[:3, :3] = orientations(fraction).as_matrix()
         pan = (1 - fraction) * start_center + fraction * ready_center
         target[:3, 3] = pan - target[:3, :3] @ center[:3]
         posture = (1 - fraction) * start + fraction * references[0]
-        preparation.append(solve(preparation[-1], target, posture))
+        knots.append(solve(knots[-1], target, posture))
 
     def require_arrival(values, target):
         tool = state(values)[0]
@@ -179,10 +182,9 @@ def plan_flip(settings_path, config, profile, measured, names):
                 or Rotation.from_matrix(target[:3, :3].T @ tool[:3, :3]).magnitude() > config['grasp_rotation_tolerance_rad']):
             raise ValueError('FLIP_POSE_UNREACHABLE')
 
-    require_arrival(preparation[-1], ready)
-    prepared = sample(preparation, min(height(initial), floor))
-    dump = [preparation[-1]]
+    require_arrival(knots[-1], ready)
+    dump_start = len(knots) - 1
     for target, posture in zip(targets[1:], references[1:]):
-        dump.append(solve(dump[-1], target, posture))
-    require_arrival(dump[-1], targets[-1])
-    return prepared, sample(dump, floor, recipe['dump_seconds'])
+        knots.append(solve(knots[-1], target, posture))
+    require_arrival(knots[-1], targets[-1])
+    return sample(knots, dump_start)

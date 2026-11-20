@@ -239,9 +239,6 @@ def scenario(out, mode, websocket=False, ordinary=False, physics=False, replay=N
                 wait(lambda:not states[-1].lease_active and views[-1]['stop_confirmed'])
             before=position()
             first=len(states)-1
-            click(0,0);done('FLIP_READY')
-            prepare=capture(first)
-            first=len(states)-1
             click(0,0);done('FLIP_DUMPED')
             flip=capture(first)
             tipped=position()
@@ -249,14 +246,13 @@ def scenario(out, mode, websocket=False, ordinary=False, physics=False, replay=N
             first=len(states)-1
             click(0,0);done('FLIP_RETURNED')
             (out/'compact-flip-feedback.json').write_text(json.dumps(
-                dict(prepare=prepare,flip=flip,returned=capture(first))))
+                dict(flip=flip,returned=capture(first))))
             returned=position()
             assert all(abs(returned[name]-before[name])<=tolerance for name in profile.limits)
-            checks.append('three fresh X presses reach preparation, flip and measured return without retained lease')
+            checks.append('two fresh X presses complete continuous flip and measured return without retained lease')
             regrip()
             assert views[-1]['flip_step']==0
             checks.append('a fresh regrip after X return moves under ordinary tool following and releases its lease')
-            click(0,0);done('FLIP_READY')
             first=len(accepted)
             click(0,0)
             wait(lambda:any(cmd.task_id=='pico_flip_dump' for cmd in accepted[first:]),10.)

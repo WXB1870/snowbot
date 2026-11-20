@@ -10,7 +10,7 @@ import numpy as np
 from bindu_teleoperation.vr.mapping import pose_matrix
 
 PICO_MAPPING = 'pico_snowbot_v1'
-FLIP_STAGES = ('flip_prepare', 'flip_dump', 'flip_return')
+FLIP_STAGES = ('flip_dump', 'flip_return')
 
 
 def temporary_capture_refusal(code, accepted_commands):
@@ -679,7 +679,7 @@ class PicoControl:
         elif operation in FLIP_STAGES:
             self.flip_step=(FLIP_STAGES.index(operation)+1)%len(FLIP_STAGES)
             self.phase='flip_wait' if self.flip_step else 'tool_standby'
-            self.reason=('FLIP_RETURNED','FLIP_READY','FLIP_DUMPED')[self.flip_step]
+            self.reason='FLIP_DUMPED' if self.flip_step else 'FLIP_RETURNED'
             self.squeeze_released=[False,False]
         elif operation=='prepare':
             self.phase,self.reason='standby','PREPARED'
@@ -786,12 +786,12 @@ def loading_guide(view, modes):
     """One operator instruction shared by the headset and computer view."""
     if view['phase']=='flipping':
         title={'FLIP_WAIT_HOLD':'已受理翻铲，等待保持参考','FLIP_PLANNING':'正在规划翻铲',
-               'FLIP_WAIT_REST':'轨迹已校验，等待关节停稳','FLIP_PREPARE':'正在衔接翻铲准备位',
+               'FLIP_WAIT_REST':'轨迹已校验，等待关节停稳',
                'FLIP_DUMP':'正在翻铲','FLIP_RETURN':'正在回到原铲姿'}
         return dict(title=title[view['reason']],detail='Y 取消',key='Y',step='flipping')
     if view['phase']=='flip_wait':
-        title='准备位已到' if view['flip_step']==1 else '翻铲完成'
-        detail='再按 X 翻铲' if view['flip_step']==1 else '再按 X 回到原铲姿'
+        title='翻铲完成'
+        detail='再按 X 回到原铲姿'
         return dict(title=title,detail=detail+'；也可重新握合接管',key='X',step='flip_wait')
     if view['phase']=='standby' and view['reason'].startswith('FLIP_PRECHECK:'):
         if view['reason'].startswith('FLIP_PRECHECK:BrokenProcessPool:'):

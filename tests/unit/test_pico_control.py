@@ -34,8 +34,8 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(rig.core.pending,stop)
                 self.assertEqual(rig.core.reason,'FLIP_WAIT_HOLD')
                 self.assertTrue(rig.core.complete(stop.token,True,now=rig.now))
-                prepare,=rig.step()
-                self.assertEqual(prepare.operation,'flip_prepare')
+                dump,=rig.step()
+                self.assertEqual(dump.operation,'flip_dump')
                 self.assertEqual(rig.step(),[])
 
     async def test_early_flip_plans_while_moving_and_revalidates_before_move(self):
@@ -81,7 +81,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(node.feedback().stopped)
                     self.assertEqual(start,dict(positions,head_joint_1=0.))
                     if outcome=='late_plan':rig.click(0,1)
-                    node.flip_paths={'flip_prepare':S(names=NAMES,points=((0.,)*len(NAMES),),duration=1.)}
+                    node.flip_paths={'flip_dump':S(names=NAMES,points=((0.,)*len(NAMES),),duration=1.)}
                 node.plan_compact_flip=AsyncMock(side_effect=plan)
                 async def pause():
                     self.assertEqual(rig.core.reason,'FLIP_WAIT_REST')
@@ -101,7 +101,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 if outcome=='move':
                     node.move.assert_awaited_once()
                     self.assertEqual(node.move.await_args.kwargs['flip_start'],measured)
-                    self.assertEqual(rig.core.reason,'FLIP_READY')
+                    self.assertEqual(rig.core.reason,'FLIP_DUMPED')
                 else:
                     node.move.assert_not_awaited()
                     self.assertIsNone(node.flip_paths)
@@ -137,14 +137,14 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 node.release_lease=AsyncMock()
                 node.submit=S(call_async=Mock())
                 with self.assertRaisesRegex(RuntimeError,error):
-                    await node.move(S(operation='flip_prepare'),planned,1.,replay=S(names=NAMES,points=()),
+                    await node.move(S(operation='flip_dump'),planned,1.,replay=S(names=NAMES,points=()),
                                     flip_start=planned)
                 node.prepare_hold_reference.assert_awaited_once_with(unittest.mock.ANY,lease=lease,
                                                                      previous=node.primitive_nominal_hold)
                 node.submit.call_async.assert_not_called()
                 node.release_lease.assert_awaited_once()
 
-    def test_compact_flip_three_new_presses_without_extra_stop_wait(self):
+    def test_compact_flip_two_new_presses_without_extra_stop_wait(self):
         rig=Rig(guided=True,dual=True)
         rig.core.teleop_mode='bimanual_tool'
         rig.core.flip_enabled=True
@@ -164,8 +164,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         rig.core.teleop_mode='bimanual_tool'
         rig.core.flip_enabled=True
         rig.click(0,0);rig.complete()
-        rig.click(0,0);rig.complete()
-        self.assertEqual(rig.core.flip_step,2)
+        self.assertEqual(rig.core.flip_step,1)
         rig.step()
         rig.grips=[1.,1.]
         self.assertEqual([effect.operation for effect in rig.step()],['follow'])
@@ -223,7 +222,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     broken.submit.return_value=result
                 node.flip_pool=broken;node.flip_paths=None
                 fresh=Mock()
-                result=Future();result.set_result((([0.,1.],[[.1],[.2]]),([0.,1.],[[.2],[.3]])))
+                result=Future();result.set_result(([0.,.4,1.],[[.1],[.2],[.3]]))
                 fresh.submit.return_value=result
                 with patch('concurrent.futures.ProcessPoolExecutor',return_value=fresh) as create_pool:
                     rig.buttons[0]=1
@@ -243,6 +242,11 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     create_pool.assert_called_once()
                     self.assertEqual(fresh.submit.call_args.args[-2],{'joint':.1})
                     node.move.assert_awaited_once()
+                    flip=node.move.await_args.kwargs['replay']
+                    self.assertEqual(flip.points,((.1,),(.2,),(.3,)))
+                    returned=node.flip_paths['flip_return']
+                    self.assertEqual(returned.times,(0.,.6,1.))
+                    self.assertEqual(returned.points,flip.points[::-1])
                     self.assertEqual(rig.core.phase,'flip_wait')
 
     def test_ground_lift_requires_relative_fault_long_x_and_released_controls(self):
@@ -1367,7 +1371,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         measured=dict.fromkeys(NAMES,.025)
         node.reading=lambda:(node.state,measured)
         node.cancel_tool=AsyncMock()
-        holds=[{'positions':dict.fromkeys(NAMES,value)} for value in (0.,.01,.02)]
+        holds=[{'positions':dict.fromkeys(NAMES,value)} for value in (0.,.01)]
         node.prepare_hold_reference=AsyncMock(side_effect=holds)
         plans={stage:S(names=NAMES,points=((.01*(index+1),)*16,),duration=1.)
                for index,stage in enumerate(FLIP_STAGES)}
@@ -1386,7 +1390,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
             await node.perform(intent)
             rig.step()
         node.plan_compact_flip.assert_awaited_once()
-        self.assertEqual(node.move.await_count,3)
+        self.assertEqual(node.move.await_count,2)
         node.cancel_tool.assert_not_awaited()
         self.assertEqual(rig.core.reason,'FLIP_RETURNED')
         self.assertTrue(all(value==.025 for value in measured.values()))

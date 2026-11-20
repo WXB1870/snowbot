@@ -800,13 +800,11 @@ class PicoNode(RuntimeNode):
             raise
         finally:
             if future is not None and not future.done():future.cancel()
-        prepare,flip=(Replay(tuple(times),tuple(map(tuple,points)),self.names,'g099-curved','',1.)
-                      for times,points in result)
-        times=tuple(flip.duration-t for t in reversed(flip.times))
-        times+=tuple(flip.duration+prepare.duration-t for t in reversed(prepare.times[:-1]))
-        returned=Replay(times,
-                        flip.points[::-1]+prepare.points[-2::-1],self.names,flip.tool_id,'',1.)
-        self.flip_paths={FLIP_STAGES[0]:prepare,FLIP_STAGES[1]:flip,FLIP_STAGES[2]:returned}
+        times,points=result
+        flip=Replay(tuple(times),tuple(map(tuple,points)),self.names,'g099-curved','',1.)
+        returned=Replay(tuple(flip.duration-t for t in reversed(flip.times)),
+                        flip.points[::-1],self.names,flip.tool_id,'',1.)
+        self.flip_paths={FLIP_STAGES[0]:flip,FLIP_STAGES[1]:returned}
 
     def accept_ground_observation(self,value):
         initial=self.ground_recovery_plan['initial'];cfg=self.tool_cfg['ground_recovery']
@@ -1437,7 +1435,7 @@ class PicoNode(RuntimeNode):
                 flip_start=measured if early_flip else None
                 if early_flip:
                     await self.wait_flip_start(intent)
-                    self.control.reason='FLIP_PREPARE'
+                    self.control.reason='FLIP_DUMP'
                 self.current(intent)
                 state,_=self.reading()
                 if self.flip_identity!=(state.instance_id,state.lease_epoch):
@@ -1446,7 +1444,7 @@ class PicoNode(RuntimeNode):
                 read_only=False
                 await self.move(intent,dict(zip(plan.names,plan.points[-1])),plan.duration,replay=plan,flip_start=flip_start)
                 self.flip_identity=(self.state.instance_id,self.state.lease_epoch)
-                if intent.operation==FLIP_STAGES[2]:self.flip_paths=None
+                if intent.operation==FLIP_STAGES[1]:self.flip_paths=None
             elif intent.operation=='prepare':
                 # An explicit A target takes precedence over the library home.
                 if not self.position_contract and self.control.load!='empty':raise RuntimeError('PICO_PREPARE_REQUIRES_EMPTY')
