@@ -230,10 +230,11 @@ def arm_rx_trace(stack, interface, cpu):
     if tracefs is None:
         raise ValueError('tracefs unavailable')
     instance = tracefs/'instances'/f'snowbot-ecat-rx-{os.getpid()}'
-    irq_filter = ' || '.join(f'irq == {irq}' for irq in irqs)
-    events = {'irq/irq_handler_entry': irq_filter, 'irq/irq_handler_exit': irq_filter,
-              'irq/softirq_raise': 'vec == 3', 'irq/softirq_entry': 'vec == 3',
-              'irq/softirq_exit': 'vec == 3', 'napi/napi_poll': f'dev_name == "{interface}"',
+    # Shared CPU interrupts can delay receive work after the NIC has raised NET_RX.
+    events = {'irq/irq_handler_entry': None, 'irq/irq_handler_exit': None,
+              'irq/softirq_raise': 'vec == 3', 'irq/softirq_entry': None,
+              'irq/softirq_exit': None, 'napi/napi_poll': f'dev_name == "{interface}"',
+              'sched/sched_wakeup': f'comm == "ksoftirqd/{cpu}"',
               'sched/sched_switch': None}
     with ExitStack() as setup:
         instance.mkdir()
@@ -250,7 +251,7 @@ def arm_rx_trace(stack, interface, cpu):
         armed_ns = time.monotonic_ns()
         (instance/'tracing_on').write_text('1')
         stack.enter_context(setup.pop_all())
-    return instance, dict(status='armed', cpu=cpu, irqs=irqs, trace_clock='mono',
+    return instance, dict(status='armed', cpu=cpu, irqs=irqs, irq_scope='all_on_cpu', trace_clock='mono',
                           events=list(events), armed_mono_ns=armed_ns)
 
 
