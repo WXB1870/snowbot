@@ -3,6 +3,7 @@ import argparse
 import csv
 import ctypes
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -96,7 +97,7 @@ def new_fault(log):
         if match:
             sequence, send_ns = map(int, match.groups())
             fault = dict(sequence=sequence, send_ns=send_ns)
-            for field in ('receive_ns', 'recv_begin_ns', 'recv_end_ns'):
+            for field in ('tid', 'receive_ns', 'recv_begin_ns', 'recv_end_ns'):
                 value = re.search(rb'\b'+field.encode()+rb'=(\d+)', line)
                 if value:
                     fault[field] = int(value[1])
@@ -219,19 +220,23 @@ def interface_counters(netdev):
     return dict(read_begin_ns=started, read_end_ns=time.monotonic_ns(), counters=counters)
 
 
-def arm_trace(stack, name, events, cpu=None):
+def tracefs_root():
     tracefs = next((p for p in (Path('/sys/kernel/tracing'), Path('/sys/kernel/debug/tracing'))
                     if (p/'available_events').is_file()), None)
     if tracefs is None:
         raise ValueError('tracefs unavailable')
-    instance = tracefs/'instances'/f'snowbot-ecat-{name}-{os.getpid()}'
+    return tracefs
+
+
+def arm_trace(stack, name, events, cpu=None, buffer_kb=512):
+    instance = tracefs_root()/'instances'/f'snowbot-ecat-{name}-{os.getpid()}'
     with ExitStack() as setup:
         instance.mkdir()
         setup.callback(instance.rmdir)
         (instance/'tracing_on').write_text('0')
         (instance/'trace_clock').write_text('mono')
         if cpu is None:
-            (instance/'buffer_size_kb').write_text('512')
+            (instance/'buffer_size_kb').write_text(str(buffer_kb))
         else:
             (instance/'tracing_cpumask').write_text(format(1 << cpu, 'x'))
             # Field logs showed delays of about a second before the first fault report.
@@ -276,6 +281,32 @@ def arm_disk_trace(stack, log):
     return instance, info
 
 
+def arm_soem_trace(stack, binary):
+    # This failure-only AArch64 instruction overwrites the last in-frame WKC with -1.
+    # Its file offset, registers and stack layout apply only to this exact installed ELF.
+    binary = binary.resolve(strict=True)
+    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    if digest != '471386b573c03b89bad06fd1f9c840bf22455d0cfcb621cd99fd39893c98067d':
+        raise ValueError(f'unsupported SOEM binary sha256={digest}')
+    control = tracefs_root()/'uprobe_events'
+    event = f'snowbot_soem_{os.getpid()}/no_frame'
+
+    def configure(command):
+        # Append a single tracefs command without seeking or truncating other probes.
+        with os.fdopen(os.open(control, os.O_WRONLY | os.O_APPEND), 'wb', buffering=0) as stream:
+            stream.write((command+'\n').encode())
+
+    with ExitStack() as setup:
+        configure(f'p:{event} {binary}:0x24582c idx=%x22:u32 last_wkc=%x20:s32 '
+                  'deadline_sec=+40($stack):u32 deadline_usec=+44($stack):u32 '
+                  'revents=+54($stack):u16 caller=%x30:x64 site=%pc:x64')
+        setup.callback(configure, f'-:{event}')
+        instance, info = arm_trace(setup, 'soem', {event: None}, buffer_kb=32)
+        stack.enter_context(setup.pop_all())
+    info.update(binary=str(binary), binary_sha256=digest, file_offset=0x24582c)
+    return instance, info
+
+
 def save_rx_trace(instance, path):
     first_ns = last_ns = None
     with (instance/'trace').open('rb') as trace, path.open('xb') as output:
@@ -300,6 +331,7 @@ def main(argv=None):
     parser.add_argument('--service-pid', type=int, help='automatic base capture, save only the first fault')
     parser.add_argument('--rx-trace-cpu', type=int, choices=range(os.cpu_count() or 1), metavar='CPU',
                         help='trace receive scheduling on this CPU and log-device block requests on all CPUs')
+    parser.add_argument('--soem-binary', type=Path, help='trace the verified SOEM no-frame return site')
     args = parser.parse_args(argv)
     if sys.platform != 'linux' or struct.calcsize('P') != 8:
         parser.error('capture requires 64-bit Linux')
@@ -363,12 +395,21 @@ def main(argv=None):
             except (OSError, ValueError) as exc:
                 trace_metadata['disk_trace'] = dict(status='unavailable', error=str(exc))
                 print('ECAT_DISK_TRACE_UNAVAILABLE', exc, flush=True)
+        if args.soem_binary is not None:
+            try:
+                soem, info = arm_soem_trace(stack, args.soem_binary)
+                traces['soem_trace'] = (soem, 'soem-no-frame.log')
+                trace_metadata['soem_trace'] = info
+                print('ECAT_SOEM_TRACE_READY', info['binary_sha256'], flush=True)
+            except (OSError, ValueError) as exc:
+                trace_metadata['soem_trace'] = dict(status='unavailable', error=str(exc))
+                print('ECAT_SOEM_TRACE_UNAVAILABLE', exc, flush=True)
         print('ECAT_CAPTURE_READY', args.interface, str(args.servo_log), flush=True)
         frames, metadata = collect(sock, log, phc_clock,
                                    lambda: stopped.is_set() or (parent is not None and not parent.exists()))
         if parent is not None and not metadata['fault']:
             return
-        # Freeze both rings before the recorder issues any writes to the log volume.
+        # Freeze the rings before the recorder issues any writes to the log volume.
         for key, (instance, _) in traces.items():
             try:
                 (instance/'tracing_on').write_text('0')
