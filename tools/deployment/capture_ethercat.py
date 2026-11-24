@@ -27,6 +27,7 @@ FRAME_FIELDS = ('observed_mono_ns', 'direction', 'command', 'index', 'address',
                 'data_len', 'first_wkc', 'software_realtime_ns', 'hardware_phc_ns')
 BAD_CYCLE = re.compile(rb'\[ECAT-FAULT-CYCLE\].*?sequence=(\d+) first_bad=1\b.*?'
                        rb'send_ns=(\d+)')
+TRACE_TIME = re.compile(rb'\[\d+\]\s+\S+\s+(\d+)\.(\d+):')
 
 
 def frame_record(frame, direction, ancillary, observed_ns):
@@ -218,6 +219,55 @@ def interface_counters(netdev):
     return dict(read_begin_ns=started, read_end_ns=time.monotonic_ns(), counters=counters)
 
 
+def arm_rx_trace(stack, interface, cpu):
+    irq_suffix = re.compile(r'\b' + re.escape(interface) + r'-TxRx-\d+\s*$')
+    irqs = [int(line.split(':', 1)[0]) for line in Path('/proc/interrupts').read_text().splitlines()
+            if irq_suffix.search(line)]
+    if not irqs:
+        raise ValueError(f'no queue IRQs found for {interface}')
+    tracefs = next((p for p in (Path('/sys/kernel/tracing'), Path('/sys/kernel/debug/tracing'))
+                    if (p/'available_events').is_file()), None)
+    if tracefs is None:
+        raise ValueError('tracefs unavailable')
+    instance = tracefs/'instances'/f'snowbot-ecat-rx-{os.getpid()}'
+    irq_filter = ' || '.join(f'irq == {irq}' for irq in irqs)
+    events = {'irq/irq_handler_entry': irq_filter, 'irq/irq_handler_exit': irq_filter,
+              'irq/softirq_raise': 'vec == 3', 'irq/softirq_entry': 'vec == 3',
+              'irq/softirq_exit': 'vec == 3', 'napi/napi_poll': f'dev_name == "{interface}"',
+              'sched/sched_switch': None}
+    with ExitStack() as setup:
+        instance.mkdir()
+        setup.callback(instance.rmdir)
+        (instance/'tracing_on').write_text('0')
+        (instance/'trace_clock').write_text('mono')
+        (instance/'tracing_cpumask').write_text(format(1 << cpu, 'x'))
+        (instance/'buffer_size_kb').write_text('2048')
+        for event, event_filter in events.items():
+            entry = instance/'events'/event
+            if event_filter:
+                (entry/'filter').write_text(event_filter)
+            (entry/'enable').write_text('1')
+        armed_ns = time.monotonic_ns()
+        (instance/'tracing_on').write_text('1')
+        stack.enter_context(setup.pop_all())
+    return instance, dict(status='armed', cpu=cpu, irqs=irqs, trace_clock='mono',
+                          events=list(events), armed_mono_ns=armed_ns)
+
+
+def save_rx_trace(instance, path):
+    first_ns = last_ns = None
+    with (instance/'trace').open('rb') as trace, path.open('xb') as output:
+        for line in trace:
+            output.write(line)
+            match = TRACE_TIME.search(line)
+            if match:
+                seconds, fraction = match.groups()
+                last_ns = int(seconds)*10**9 + int(fraction.ljust(9, b'0'))
+                if first_ns is None:
+                    first_ns = last_ns
+    return dict(file=path.name, first_event_mono_ns=first_ns, last_event_mono_ns=last_ns)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--interface', required=True)
@@ -226,6 +276,8 @@ def main(argv=None):
     parser.add_argument('--enable-hardware-rx', action='store_true',
                         help='temporarily request all-frame RX hardware timestamps and restore the prior filter')
     parser.add_argument('--service-pid', type=int, help='automatic base capture, save only the first fault')
+    parser.add_argument('--rx-trace-cpu', type=int, choices=range(os.cpu_count() or 1), metavar='CPU',
+                        help='record receive IRQ, NET_RX, NAPI and scheduling on this CPU in tracefs')
     args = parser.parse_args(argv)
     if sys.platform != 'linux' or struct.calcsize('P') != 8:
         parser.error('capture requires 64-bit Linux')
@@ -269,14 +321,32 @@ def main(argv=None):
         if args.service_pid is None:
             log.seek(0, os.SEEK_END)
         sock.bind((args.interface, ETH_P_ALL))
-        print('ECAT_CAPTURE_READY', args.interface, str(args.servo_log), flush=True)
         parent = Path('/proc')/str(args.service_pid) if args.service_pid else None
+        trace = trace_info = None
+        if args.rx_trace_cpu is not None:
+            try:
+                trace, trace_info = arm_rx_trace(stack, args.interface, args.rx_trace_cpu)
+                print('ECAT_RX_TRACE_READY', args.interface, f'cpu={args.rx_trace_cpu}', flush=True)
+            except (OSError, ValueError) as exc:
+                trace_info = dict(status='unavailable', cpu=args.rx_trace_cpu, error=str(exc))
+                print('ECAT_RX_TRACE_UNAVAILABLE', exc, flush=True)
+        print('ECAT_CAPTURE_READY', args.interface, str(args.servo_log), flush=True)
         frames, metadata = collect(sock, log, phc_clock,
                                    lambda: stopped.is_set() or (parent is not None and not parent.exists()))
         if parent is not None and not metadata['fault']:
             return
         metadata['interface_counters'] = dict(start=counters_before, end=interface_counters(netdev))
-    args.output.mkdir(parents=True, exist_ok=False)
+        args.output.mkdir(parents=True, exist_ok=False)
+        if trace_info is not None:
+            metadata['rx_trace'] = trace_info
+        if trace is not None:
+            path = args.output/'irq-napi.log'
+            try:
+                (trace/'tracing_on').write_text('0')
+                trace_info.update(save_rx_trace(trace, path), status='saved')
+            except OSError as exc:
+                trace_info.update(status='save_failed', error=str(exc))
+                print('ECAT_RX_TRACE_SAVE_FAILED', exc, flush=True)
     with (args.output/'frames.csv').open('x', newline='') as out:
         writer = csv.writer(out)
         writer.writerow(FRAME_FIELDS)

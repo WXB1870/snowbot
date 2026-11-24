@@ -885,6 +885,21 @@ class DeploymentEntryTests(unittest.TestCase):
         self.assertGreater(info['ring_overwrites'], 0)
         self.assertEqual(info['hardware_stamped_rx'], 0)
 
+    def test_passive_capture_preserves_rx_trace_and_records_monotonic_coverage(self):
+        from tools.deployment import capture_ethercat as capture
+
+        trace = (b'# entries-in-buffer/entries-written: 2/48\n'
+                 b' <idle>-0 [000] dN.h1.. 4834.155908: irq_handler_entry: irq=308\n'
+                 b' <idle>-0 [000] .N.s1.. 4834.158072: napi_poll: work 2\n')
+        with tempfile.TemporaryDirectory() as directory:
+            instance = Path(directory)
+            (instance/'trace').write_bytes(trace)
+            output = instance/'irq-napi.log'
+            result = capture.save_rx_trace(instance, output)
+            self.assertEqual(output.read_bytes(), trace)
+        self.assertEqual(result, dict(file='irq-napi.log', first_event_mono_ns=4834155908000,
+                                      last_event_mono_ns=4834158072000))
+
     def test_scheduler_trace_uses_monotonic_fault_window(self):
         from tools.deployment.deploy import sched_trace_window
         text='# tracer: nop\nworker-41 [000] 2.900000: sched_switch: prev_pid=41 prev_state=S\n'
