@@ -219,30 +219,23 @@ def interface_counters(netdev):
     return dict(read_begin_ns=started, read_end_ns=time.monotonic_ns(), counters=counters)
 
 
-def arm_rx_trace(stack, interface, cpu):
-    irq_suffix = re.compile(r'\b' + re.escape(interface) + r'-TxRx-\d+\s*$')
-    irqs = [int(line.split(':', 1)[0]) for line in Path('/proc/interrupts').read_text().splitlines()
-            if irq_suffix.search(line)]
-    if not irqs:
-        raise ValueError(f'no queue IRQs found for {interface}')
+def arm_trace(stack, name, events, cpu=None):
     tracefs = next((p for p in (Path('/sys/kernel/tracing'), Path('/sys/kernel/debug/tracing'))
                     if (p/'available_events').is_file()), None)
     if tracefs is None:
         raise ValueError('tracefs unavailable')
-    instance = tracefs/'instances'/f'snowbot-ecat-rx-{os.getpid()}'
-    # Shared CPU interrupts can delay receive work after the NIC has raised NET_RX.
-    events = {'irq/irq_handler_entry': None, 'irq/irq_handler_exit': None,
-              'irq/softirq_raise': 'vec == 3', 'irq/softirq_entry': None,
-              'irq/softirq_exit': None, 'napi/napi_poll': f'dev_name == "{interface}"',
-              'sched/sched_wakeup': f'comm == "ksoftirqd/{cpu}"',
-              'sched/sched_switch': None}
+    instance = tracefs/'instances'/f'snowbot-ecat-{name}-{os.getpid()}'
     with ExitStack() as setup:
         instance.mkdir()
         setup.callback(instance.rmdir)
         (instance/'tracing_on').write_text('0')
         (instance/'trace_clock').write_text('mono')
-        (instance/'tracing_cpumask').write_text(format(1 << cpu, 'x'))
-        (instance/'buffer_size_kb').write_text('2048')
+        if cpu is None:
+            (instance/'buffer_size_kb').write_text('512')
+        else:
+            (instance/'tracing_cpumask').write_text(format(1 << cpu, 'x'))
+            # Field logs showed delays of about a second before the first fault report.
+            (instance/f'per_cpu/cpu{cpu}/buffer_size_kb').write_text('8192')
         for event, event_filter in events.items():
             entry = instance/'events'/event
             if event_filter:
@@ -251,8 +244,36 @@ def arm_rx_trace(stack, interface, cpu):
         armed_ns = time.monotonic_ns()
         (instance/'tracing_on').write_text('1')
         stack.enter_context(setup.pop_all())
-    return instance, dict(status='armed', cpu=cpu, irqs=irqs, irq_scope='all_on_cpu', trace_clock='mono',
-                          events=list(events), armed_mono_ns=armed_ns)
+    return instance, dict(status='armed', trace_clock='mono', events=list(events), armed_mono_ns=armed_ns)
+
+
+def arm_rx_trace(stack, interface, cpu):
+    irq_suffix = re.compile(r'\b' + re.escape(interface) + r'-TxRx-\d+\s*$')
+    irqs = [int(line.split(':', 1)[0]) for line in Path('/proc/interrupts').read_text().splitlines()
+            if irq_suffix.search(line)]
+    if not irqs:
+        raise ValueError(f'no queue IRQs found for {interface}')
+    # Shared CPU interrupts can delay receive work after the NIC has raised NET_RX.
+    events = {'irq/irq_handler_entry': None, 'irq/irq_handler_exit': None,
+              'irq/softirq_raise': 'vec == 3', 'irq/softirq_entry': None,
+              'irq/softirq_exit': None, 'napi/napi_poll': f'dev_name == "{interface}"',
+              'sched/sched_wakeup': f'comm == "ksoftirqd/{cpu}"',
+              'sched/sched_switch': None}
+    instance, info = arm_trace(stack, 'rx', events, cpu)
+    info.update(cpu=cpu, irqs=irqs, irq_scope='all_on_cpu')
+    return instance, info
+
+
+def arm_disk_trace(stack, log):
+    dev = os.fstat(log.fileno()).st_dev
+    block = Path(f'/sys/dev/block/{os.major(dev)}:{os.minor(dev)}').resolve(strict=True)
+    if (block/'partition').exists():
+        block = block.parent
+    major, minor = map(int, (block/'dev').read_text().split(':'))
+    # The kernel stores dev_t in the tracepoint as 12 major and 20 minor bits.
+    instance, info = arm_trace(stack, 'disk', {'block/block_rq_issue': f'dev == {(major << 20) | minor}'})
+    info.update(device=block.name, device_number=f'{major}:{minor}')
+    return instance, info
 
 
 def save_rx_trace(instance, path):
@@ -278,7 +299,7 @@ def main(argv=None):
                         help='temporarily request all-frame RX hardware timestamps and restore the prior filter')
     parser.add_argument('--service-pid', type=int, help='automatic base capture, save only the first fault')
     parser.add_argument('--rx-trace-cpu', type=int, choices=range(os.cpu_count() or 1), metavar='CPU',
-                        help='record receive IRQ, NET_RX, NAPI and scheduling on this CPU in tracefs')
+                        help='trace receive scheduling on this CPU and log-device block requests on all CPUs')
     args = parser.parse_args(argv)
     if sys.platform != 'linux' or struct.calcsize('P') != 8:
         parser.error('capture requires 64-bit Linux')
@@ -323,31 +344,53 @@ def main(argv=None):
             log.seek(0, os.SEEK_END)
         sock.bind((args.interface, ETH_P_ALL))
         parent = Path('/proc')/str(args.service_pid) if args.service_pid else None
-        trace = trace_info = None
+        traces = {}
+        trace_metadata = {}
         if args.rx_trace_cpu is not None:
             try:
-                trace, trace_info = arm_rx_trace(stack, args.interface, args.rx_trace_cpu)
+                trace, info = arm_rx_trace(stack, args.interface, args.rx_trace_cpu)
+                traces['rx_trace'] = (trace, 'irq-napi.log')
+                trace_metadata['rx_trace'] = info
                 print('ECAT_RX_TRACE_READY', args.interface, f'cpu={args.rx_trace_cpu}', flush=True)
             except (OSError, ValueError) as exc:
-                trace_info = dict(status='unavailable', cpu=args.rx_trace_cpu, error=str(exc))
+                trace_metadata['rx_trace'] = dict(status='unavailable', cpu=args.rx_trace_cpu, error=str(exc))
                 print('ECAT_RX_TRACE_UNAVAILABLE', exc, flush=True)
+            try:
+                disk, info = arm_disk_trace(stack, log)
+                traces['disk_trace'] = (disk, 'block-issue.log')
+                trace_metadata['disk_trace'] = info
+                print('ECAT_DISK_TRACE_READY', info['device'], flush=True)
+            except (OSError, ValueError) as exc:
+                trace_metadata['disk_trace'] = dict(status='unavailable', error=str(exc))
+                print('ECAT_DISK_TRACE_UNAVAILABLE', exc, flush=True)
         print('ECAT_CAPTURE_READY', args.interface, str(args.servo_log), flush=True)
         frames, metadata = collect(sock, log, phc_clock,
                                    lambda: stopped.is_set() or (parent is not None and not parent.exists()))
         if parent is not None and not metadata['fault']:
             return
+        # Freeze both rings before the recorder issues any writes to the log volume.
+        for key, (instance, _) in traces.items():
+            try:
+                (instance/'tracing_on').write_text('0')
+                trace_metadata[key]['frozen_mono_ns'] = time.monotonic_ns()
+            except OSError as exc:
+                trace_metadata[key].update(status='save_failed', error=str(exc))
+                print(f'ECAT_{key.upper()}_SAVE_FAILED', 'freeze:', exc, flush=True)
+        metadata.update(trace_metadata)
         metadata['interface_counters'] = dict(start=counters_before, end=interface_counters(netdev))
         args.output.mkdir(parents=True, exist_ok=False)
-        if trace_info is not None:
-            metadata['rx_trace'] = trace_info
-        if trace is not None:
-            path = args.output/'irq-napi.log'
+        for key, (instance, filename) in traces.items():
+            info = trace_metadata[key]
+            if info['status'] == 'save_failed':
+                continue
             try:
-                (trace/'tracing_on').write_text('0')
-                trace_info.update(save_rx_trace(trace, path), status='saved')
+                info.update(save_rx_trace(instance, args.output/filename), status='saved')
+                if key == 'disk_trace':
+                    info['per_cpu_stats'] = {path.parent.name: path.read_text().strip()
+                                             for path in sorted((instance/'per_cpu').glob('cpu*/stats'))}
             except OSError as exc:
-                trace_info.update(status='save_failed', error=str(exc))
-                print('ECAT_RX_TRACE_SAVE_FAILED', exc, flush=True)
+                info.update(status='save_failed', error=str(exc))
+                print(f'ECAT_{key.upper()}_SAVE_FAILED', exc, flush=True)
     with (args.output/'frames.csv').open('x', newline='') as out:
         writer = csv.writer(out)
         writer.writerow(FRAME_FIELDS)
