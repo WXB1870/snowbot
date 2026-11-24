@@ -39,6 +39,9 @@ if [[ "$mode" == check || "$mode" == open-grippers ]]; then
     exec python3 -u "$root/tools/deployment/deploy.py" "$mode"
 fi
 if [[ "$mode" == base ]]; then
+    if [[ -f "$root/artifacts/robot/.ethercat-rx-trace-enabled" ]]; then
+        export SNOWBOT_ECAT_RX_TRACE="${SNOWBOT_ECAT_RX_TRACE-1}"
+    fi
     sudo -v
     exec python3 -u "$root/tools/deployment/deploy.py" services "$@"
 fi
