@@ -862,7 +862,8 @@ def services(bindu, workspace, execution_mode='impedance', *, machine_name=None,
                 rx_trace = []
                 if machine_name == 'orin' and os.environ.get('SNOWBOT_ECAT_RX_TRACE') == '1':
                     servo = workspace/'vendor/install/snowbot_servo_control/lib/snowbot_servo_control/servo_node'
-                    rx_trace = ['--rx-trace-cpu', '0', '--soem-binary', str(servo)]
+                    rx_trace = ['--rx-trace-cpu', '0', '--management-interface', 'enP5p6s0',
+                                '--soem-binary', str(servo)]
                 with (logdir/'ethercat-capture.log').open('w') as log:
                     popen_group(['sudo', '-n', '/usr/bin/python3', '-I',
                                  str(ROOT/'tools/deployment/capture_ethercat.py'),

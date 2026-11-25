@@ -252,20 +252,24 @@ def arm_trace(stack, name, events, cpu=None, buffer_kb=512):
     return instance, dict(status='armed', trace_clock='mono', events=list(events), armed_mono_ns=armed_ns)
 
 
-def arm_rx_trace(stack, interface, cpu):
+def arm_rx_trace(stack, interface, cpu, management_interface=None):
     irq_suffix = re.compile(r'\b' + re.escape(interface) + r'-TxRx-\d+\s*$')
     irqs = [int(line.split(':', 1)[0]) for line in Path('/proc/interrupts').read_text().splitlines()
             if irq_suffix.search(line)]
     if not irqs:
         raise ValueError(f'no queue IRQs found for {interface}')
+    napi_interfaces = [interface]
+    if management_interface and management_interface != interface:
+        napi_interfaces.append(management_interface)
+    napi_filter = ' || '.join(f'dev_name == "{name}"' for name in napi_interfaces)
     # Shared CPU interrupts can delay receive work after the NIC has raised NET_RX.
     events = {'irq/irq_handler_entry': None, 'irq/irq_handler_exit': None,
               'irq/softirq_raise': 'vec == 3', 'irq/softirq_entry': None,
-              'irq/softirq_exit': None, 'napi/napi_poll': f'dev_name == "{interface}"',
+              'irq/softirq_exit': None, 'napi/napi_poll': napi_filter,
               'sched/sched_wakeup': f'comm == "ksoftirqd/{cpu}"',
               'sched/sched_switch': None}
     instance, info = arm_trace(stack, 'rx', events, cpu)
-    info.update(cpu=cpu, irqs=irqs, irq_scope='all_on_cpu')
+    info.update(cpu=cpu, irqs=irqs, irq_scope='all_on_cpu', napi_interfaces=napi_interfaces)
     return instance, info
 
 
@@ -331,6 +335,7 @@ def main(argv=None):
     parser.add_argument('--service-pid', type=int, help='automatic base capture, save only the first fault')
     parser.add_argument('--rx-trace-cpu', type=int, choices=range(os.cpu_count() or 1), metavar='CPU',
                         help='trace receive scheduling on this CPU and log-device block requests on all CPUs')
+    parser.add_argument('--management-interface', help='also record NAPI polls on this port with --rx-trace-cpu')
     parser.add_argument('--soem-binary', type=Path, help='trace the verified SOEM no-frame return site')
     args = parser.parse_args(argv)
     if sys.platform != 'linux' or struct.calcsize('P') != 8:
@@ -380,10 +385,11 @@ def main(argv=None):
         trace_metadata = {}
         if args.rx_trace_cpu is not None:
             try:
-                trace, info = arm_rx_trace(stack, args.interface, args.rx_trace_cpu)
+                trace, info = arm_rx_trace(stack, args.interface, args.rx_trace_cpu, args.management_interface)
                 traces['rx_trace'] = (trace, 'irq-napi.log')
                 trace_metadata['rx_trace'] = info
-                print('ECAT_RX_TRACE_READY', args.interface, f'cpu={args.rx_trace_cpu}', flush=True)
+                print('ECAT_RX_TRACE_READY', args.interface, f'cpu={args.rx_trace_cpu}',
+                      'napi='+','.join(info['napi_interfaces']), flush=True)
             except (OSError, ValueError) as exc:
                 trace_metadata['rx_trace'] = dict(status='unavailable', cpu=args.rx_trace_cpu, error=str(exc))
                 print('ECAT_RX_TRACE_UNAVAILABLE', exc, flush=True)
