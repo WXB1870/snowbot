@@ -1,6 +1,6 @@
 """Snowbot x86/Jazzy assembly. prepare/build never start a device or ROS node."""
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import json
 import math
@@ -26,6 +26,8 @@ PACKAGE_CONFIG = 'package://snowbot_bringup/config/'
 BASE_LIMITS = ('max_linear_m_s', 'max_angular_rad_s', 'linear_acceleration_m_s2', 'angular_acceleration_rad_s2')
 TRAJECTORY_LIMITS = ('trajectory_max_velocity', 'trajectory_max_acceleration', 'trajectory_max_jerk')
 TARGETS = ('snowbot_servo_control', 'snowbot_dual_arm_control', 'robot_control')
+ORIN_MANAGEMENT_INTERFACE = 'enP5p6s0'
+ORIN_MANAGEMENT_CPU = 4
 
 
 def git(root, *args):
@@ -803,14 +805,60 @@ def base_commands(workspace, execution_mode='impedance', *, parameters=None, log
         ('upper', [*shell, 'ros2', 'launch', 'robot_control', 'robot_control.launch.py', 'control_source:=topic'], vendor_env))
 
 
+def hold_orin_napi():
+    """Privileged child. EOF from the base process releases the original settings."""
+    threaded = Path('/sys/class/net')/ORIN_MANAGEMENT_INTERFACE/'threaded'
+    with ExitStack() as restore:
+        if threaded.read_text().strip() == '0':
+            threaded.write_text('1\n')
+            restore.callback(threaded.write_text, '0\n')
+        threads = subprocess.check_output(
+            ['pgrep', '^napi/'+ORIN_MANAGEMENT_INTERFACE+'-'], text=True).split()
+        if threaded.read_text().strip() != '1' or len(threads) != 4:
+            raise RuntimeError(f'{ORIN_MANAGEMENT_INTERFACE}: expected four threaded NAPI queues, found {threads}')
+        for tid in map(int, threads):
+            original = os.sched_getaffinity(tid)
+            os.sched_setaffinity(tid, {ORIN_MANAGEMENT_CPU})
+            restore.callback(os.sched_setaffinity, tid, original)
+            if os.sched_getaffinity(tid) != {ORIN_MANAGEMENT_CPU}:
+                raise RuntimeError(f'NAPI thread {tid}: CPU{ORIN_MANAGEMENT_CPU} affinity failed')
+        print(f'NAPI_READY {ORIN_MANAGEMENT_INTERFACE} cpu={ORIN_MANAGEMENT_CPU} tids={",".join(threads)}', flush=True)
+        sys.stdin.buffer.read()
+
+
+@contextmanager
+def orin_management_napi():
+    # Hold the lock and restoration privilege until the last hardware child stops.
+    command = ['sudo', '-n', 'flock', '-n', '-F', '/run/snowbot-orin-napi.lock',
+               '/usr/bin/python3', '-I', str(Path(__file__).resolve()), '--hold-orin-napi']
+    with popen_group(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as helper:
+        ready = ''
+        try:
+            ready = helper.stdout.readline().strip()
+            if not ready.startswith('NAPI_READY '):
+                raise RuntimeError('Orin 管理口分核未就绪，请检查上方错误或是否已有 base 占用')
+            print(ready, flush=True)
+            yield
+        finally:
+            helper.stdin.close()
+            status = helper.wait()
+            if status and ready.startswith('NAPI_READY '):
+                raise RuntimeError(f'Orin 管理口分核恢复失败，退出码 {status}')
+
+
 def services(bindu, workspace, execution_mode='impedance', *, machine_name=None, machine=None):
+    require_stopped(bindu)  # Do not change the network underneath a running base.
+    with orin_management_napi() if machine_name == 'orin' else nullcontext():
+        return _run_services(bindu, workspace, execution_mode, machine_name=machine_name, machine=machine)
+
+
+def _run_services(bindu, workspace, execution_mode, *, machine_name, machine):
     """Operator-run native chain; the upper application has its own terminal."""
     import rclpy
     from rclpy.signals import SignalHandlerOptions
     from snowbot_ctl_msgs.msg import PositionSessionState
     from snowbot_bringup.visualization.snowbot_diagnostics import DiagnosticWriter
 
-    require_stopped(bindu)  # Do not start a second EtherCAT/controller chain.
     stamp = time.strftime('%Y%m%d-%H%M%S')+f'-{os.getpid()}'
     logdir = workspace/'startup-logs'/('services-'+stamp)
     parameters = workspace/'vendor-position.yaml'
@@ -863,7 +911,7 @@ def services(bindu, workspace, execution_mode='impedance', *, machine_name=None,
                 rx_trace = []
                 if machine_name == 'orin' and os.environ.get('SNOWBOT_ECAT_RX_TRACE') == '1':
                     servo = workspace/'vendor/install/snowbot_servo_control/lib/snowbot_servo_control/servo_node'
-                    rx_trace = ['--rx-trace-cpu', '0', '--management-interface', 'enP5p6s0',
+                    rx_trace = ['--rx-trace-cpu', '0', '--management-interface', ORIN_MANAGEMENT_INTERFACE,
                                 '--soem-binary', str(servo)]
                 with (logdir/'ethercat-capture.log').open('w') as log:
                     popen_group(['sudo', '-n', '/usr/bin/python3', '-I',
@@ -1264,4 +1312,7 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    if sys.argv[1:] == ['--hold-orin-napi']:
+        hold_orin_napi()
+    else:
+        raise SystemExit(main())

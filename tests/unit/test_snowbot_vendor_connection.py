@@ -329,6 +329,47 @@ int main(){for(bool left:{false,true}){
 
 
 class DeploymentEntryTests(unittest.TestCase):
+    def test_orin_napi_restores_mode_and_affinities_after_eof_or_partial_setup(self):
+        from contextlib import ExitStack, redirect_stdout
+        import io
+        from unittest.mock import Mock, patch
+        from tools.deployment import deploy
+
+        for initial_mode, fail in [('0', False), ('1', False), ('0', True)]:
+            with self.subTest(initial_mode=initial_mode, fail=fail), ExitStack() as stack:
+                root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+                threaded = root/deploy.ORIN_MANAGEMENT_INTERFACE/'threaded'
+                threaded.parent.mkdir()
+                threaded.write_text(initial_mode)
+                original = {tid: {tid % 3, 5} for tid in (10, 11, 12, 13)}
+                masks = original.copy()
+                def set_affinity(tid, mask):
+                    if fail and tid == 12 and mask == {4}:
+                        raise PermissionError('pin failed')
+                    masks[tid] = mask
+                def on_ready():
+                    self.assertEqual(threaded.read_text().strip(), '1')
+                    self.assertEqual(list(masks.values()), [{4}]*4)
+                    return b''
+                stream = Mock()
+                stream.buffer.read.side_effect = on_ready
+                stack.enter_context(patch.object(deploy, 'Path', return_value=root))
+                stack.enter_context(patch.object(deploy.subprocess, 'check_output', return_value='10 11 12 13'))
+                stack.enter_context(patch.object(deploy.os, 'sched_getaffinity', masks.__getitem__, create=True))
+                stack.enter_context(patch.object(deploy.os, 'sched_setaffinity', set_affinity, create=True))
+                stack.enter_context(patch.object(deploy.sys, 'stdin', stream))
+                output = stack.enter_context(redirect_stdout(io.StringIO()))
+                if fail:
+                    with self.assertRaises(PermissionError):
+                        deploy.hold_orin_napi()
+                    self.assertEqual(output.getvalue(), '')
+                else:
+                    deploy.hold_orin_napi()
+                    self.assertIn('NAPI_READY enP5p6s0 cpu=4', output.getvalue())
+                    stream.buffer.read.assert_called_once()
+                self.assertEqual(masks, original)
+                self.assertEqual(threaded.read_text().strip(), initial_mode)
+
     def test_machine_recipe_replaces_generated_clearance_on_rebuild(self):
         from tools.deployment import deploy
         with tempfile.TemporaryDirectory() as tmp:
