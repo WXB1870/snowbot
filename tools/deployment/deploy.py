@@ -784,7 +784,8 @@ def copy_service_output(name, child, writer, fault_log=None):
 
 def base_commands(workspace, execution_mode='impedance', *, parameters=None, logdir=None):
     vendor_env = {k:v for k,v in os.environ.items() if k in
-        ('HOME', 'USER', 'LANG', 'TERM', 'ROS_DOMAIN_ID', 'RMW_IMPLEMENTATION', 'FASTDDS_BUILTIN_TRANSPORTS', 'IMPEDANCE_PARAMS_YAML', 'BINDU_TIMING_TRACE')}
+        ('HOME', 'USER', 'LANG', 'TERM', 'ROS_DOMAIN_ID', 'RMW_IMPLEMENTATION', 'FASTDDS_BUILTIN_TRANSPORTS',
+         'FASTRTPS_DEFAULT_PROFILES_FILE', 'IMPEDANCE_PARAMS_YAML', 'BINDU_TIMING_TRACE')}
     vendor_env['PATH'] = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
     if logdir:
         vendor_env['ROS_LOG_DIR'] = str(logdir/'ros-log')
@@ -792,7 +793,7 @@ def base_commands(workspace, execution_mode='impedance', *, parameters=None, log
              'source "$1/tools/deployment/snowbot_vendor/env_118.sh" "$2/vendor"; shift 2; exec stdbuf -oL -eL "$@"',
              'snowbot-vendor', str(ROOT), str(workspace)]
     sudo = ['sudo', '-n', 'env', *[k+'='+vendor_env[k] for k in
-            ('ROS_DOMAIN_ID', 'RMW_IMPLEMENTATION', 'FASTDDS_BUILTIN_TRANSPORTS', 'IMPEDANCE_PARAMS_YAML',
+            ('ROS_DOMAIN_ID', 'RMW_IMPLEMENTATION', 'FASTDDS_BUILTIN_TRANSPORTS', 'FASTRTPS_DEFAULT_PROFILES_FILE', 'IMPEDANCE_PARAMS_YAML',
              'BINDU_TIMING_TRACE', 'ROS_LOG_DIR') if k in vendor_env]]
     return (
         ('servo', [*sudo, *shell, 'ros2', 'run', 'snowbot_servo_control', 'servo_node',

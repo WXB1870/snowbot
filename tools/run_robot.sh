@@ -35,6 +35,9 @@ root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}"
 export FASTDDS_BUILTIN_TRANSPORTS="${FASTDDS_BUILTIN_TRANSPORTS:-UDPv4}"
 source "$root/artifacts/robot/upper/env.sh"
+if [[ -f "$root/artifacts/robot/fastdds-wired.xml" ]]; then
+    export FASTRTPS_DEFAULT_PROFILES_FILE="$root/artifacts/robot/fastdds-wired.xml"
+fi
 if [[ "$mode" == check || "$mode" == open-grippers ]]; then
     exec python3 -u "$root/tools/deployment/deploy.py" "$mode"
 fi
