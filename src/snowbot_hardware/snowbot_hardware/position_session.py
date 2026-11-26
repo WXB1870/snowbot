@@ -321,7 +321,11 @@ class PositionSessionDevices:
             self.health.state(layer, msg)
         except (ValueError, RuntimeError) as exc:
             self.health.states.pop(layer, None)
-            self.node.get_logger().warn(str(exc), throttle_duration_sec=1.)
+            message = str(exc)
+            if message == 'SNOWBOT_SESSION_STATE_INVALID:'+layer:
+                detail = self.health.last_state_rejection[layer]
+                message += ' '+json.dumps(detail, separators=(',', ':'), allow_nan=False)
+            self.node.get_logger().warn(message, throttle_duration_sec=1.)
 
     def reference_diagnostic(self, reason, cached_stamp, now):
         obs = self.health.observation

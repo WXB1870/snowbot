@@ -115,6 +115,8 @@ class SessionHealth:
         self.reference_mode = 2
         self.now, self.steady = now, steady
         self.states, self.received = {}, {}
+        self.last_state_rejection = {}
+        self.last_layer_failure = None
         self.observation = None
         self.on_stale = on_stale
         self.callback_received_ros = None
@@ -191,14 +193,19 @@ class SessionHealth:
     def state(self, layer, msg):
         stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         now = self.now()
-        if (msg.layer != layer or msg.header.stamp.sec < 0 or
+        invalid = (msg.layer != layer or msg.header.stamp.sec < 0 or
                 not 0 <= msg.header.stamp.nanosec < 1_000_000_000 or
-                not math.isfinite(stamp) or stamp <= 0 or not math.isfinite(now) or now < stamp):
-            raise ValueError('SNOWBOT_SESSION_STATE_INVALID:'+layer)
+                not math.isfinite(stamp) or stamp <= 0 or not math.isfinite(now) or now < stamp)
         previous = self.states.get(layer)
-        if previous is not None and stamp <= previous[0]:
+        if not invalid and previous is not None and stamp <= previous[0]:
             return False
-        if now-stamp > .2:
+        if invalid or now-stamp > .2:
+            self.last_state_rejection[layer] = dict(
+                message_layer=msg.layer, stamp_sec=msg.header.stamp.sec,
+                stamp_nanosec=msg.header.stamp.nanosec, received_at=now if math.isfinite(now) else None,
+                source_age_ms=(now-stamp)*1000 if math.isfinite(now-stamp) else None,
+                startup_complete=msg.startup_complete, feedback_ready=msg.feedback_ready,
+                instance_id=msg.instance_id)
             raise ValueError('SNOWBOT_SESSION_STATE_INVALID:'+layer)
         self.states[layer] = stamp, msg
         self.received[layer] = self.steady()
@@ -289,9 +296,21 @@ class SessionHealth:
             raise RuntimeError('SNOWBOT_POSITION_FEEDBACK_INVALID')
         for layer in ('upper', 'middle', 'servo'):
             stamp, state = self.states.get(layer, (0., None))
-            if (state is None or not 0 <= self.now()-stamp <= .2 or
-                    not 0 <= self.steady()-self.received[layer] <= .2 or not state.startup_complete or
+            checked_at = self.now()
+            source_age = checked_at-stamp if state is not None else None
+            received = self.received.get(layer)
+            receipt_age = self.steady()-received if received is not None else None
+            if (state is None or not 0 <= source_age <= .2 or
+                    not 0 <= receipt_age <= .2 or not state.startup_complete or
                     not state.feedback_ready or not state.instance_id):
+                self.last_layer_failure = dict(
+                    layer=layer, checked_at=checked_at if math.isfinite(checked_at) else None,
+                    cached=state is not None, max_age_ms=200,
+                    source_age_ms=source_age*1000 if source_age is not None and math.isfinite(source_age) else None,
+                    last_accepted_age_ms=receipt_age*1000 if receipt_age is not None and math.isfinite(receipt_age) else None,
+                    startup_complete=getattr(state, 'startup_complete', None),
+                    feedback_ready=getattr(state, 'feedback_ready', None), instance_id=getattr(state, 'instance_id', None),
+                    last_rejected_input=self.last_state_rejection.get(layer))
                 raise RuntimeError('SNOWBOT_SESSION_LAYER_UNAVAILABLE:'+layer)
             if layer == 'upper' and state.control_source != 'topic':
                 raise RuntimeError('SNOWBOT_CONTROL_SOURCE_NOT_TOPIC')
@@ -383,6 +402,7 @@ def stop_diagnostic(health, engine, now):
     device_fault = bool(obs and getattr(obs, 'session_reason', 0) >= 3)
     servo = health.states.get('servo', (None, None))[1]
     return dict(reason=reason, ack_reason=ack_reason, session=session, sequence=sequence,
+        last_layer_failure=health.last_layer_failure,
         recovery_required=('device_inspection' if device_fault else
                            'stop_confirmation' if ack_reason or engine.stop_fault or pause_ack_only else 'measured_rest'),
         servo_rejection={key:getattr(servo,key,None) for key in
