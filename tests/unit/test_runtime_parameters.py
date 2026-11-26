@@ -193,7 +193,7 @@ class RuntimeParameterTests(unittest.TestCase):
         for name in ('snowbot_real_teleop.json','teleop_pico_snowbot_sim.json'):
             load_deployment(example/name,package_share('bindu_runtime'))
 
-    def test_orin_linear_limit_applies_in_both_directions(self):
+    def test_orin_reverses_linear_axis_and_limits_both_directions(self):
         from bindu_contracts.teleoperation import VRFrame
         from bindu_teleoperation.base import BaseTeleop, ZERO, validate_base_config
         from tools.deployment import deploy
@@ -205,7 +205,7 @@ class RuntimeParameterTests(unittest.TestCase):
             deploy.write_machine_site(path, recipe, machine)
             arguments = json.loads(path.read_text())['arguments']
             config = json.loads(Path(arguments['base_config']).read_text())
-        for stick, expected in ((1., .5), (-1., -.5)):
+        for stick, expected in ((1., -.5), (-1., .5)):
             with self.subTest(stick=stick):
                 base = BaseTeleop(config)
                 step = .02
