@@ -37,7 +37,7 @@ def plan_flip(settings_path, config, profile, measured, names):
     from bindu_kinematics.bimanual import dual_grip_basis
     from scipy.interpolate import make_interp_spline
     from scipy.optimize import least_squares
-    from scipy.spatial.transform import Rotation, Slerp
+    from scipy.spatial.transform import Rotation
 
     mount, recipe, check, fk, model_names = geometry(settings_path, config['urdf'])
     ref_names = recipe['reference_joint_names']
@@ -58,11 +58,17 @@ def plan_flip(settings_path, config, profile, measured, names):
     left_axis = np.asarray(left_grasp.get('axis_in_left_flange', mount[:3, 1]))
     tool_basis = dual_grip_basis(np.asarray(recipe['shaft_axis_in_tool']), np.array([0., 1., 0.]))
     left_grip_in_tool = np.asarray(recipe['left_grip_in_tool_m'])
-    center = np.r_[recipe['pan_center_m'], 1.]
+    center = np.r_[recipe['dump_pan_center_in_tool_m'], 1.]
+    dump_center = np.asarray(recipe['dump_center_in_base_m'])
+    center_tolerance = recipe['dump_center_tolerance_m']
     vr_mount = np.asarray(config['left_to_tool']).reshape(4, 4)
     ground = config['vr_ground_limit']
     points = (np.c_[ground['points_in_tool_m'], np.ones(len(ground['points_in_tool_m']))]
               @ (np.linalg.inv(mount) @ vr_mount).T)[:, :3]
+    pan_transform = recipe['dump_pan_from_ground_hull']
+    pan_rotation = Rotation.from_euler('xyz', pan_transform['rpy_rad']).as_matrix()
+    pan_points = points @ pan_rotation.T + pan_transform['xyz_m']
+    physical_floor = recipe['ground']['z_in_base_m'] + recipe['acceptance']['min_ground_clearance_m']
     floor = recipe['ground']['z_in_base_m'] + max(0., -ground['max_penetration_m'])
     caps = np.array([[getattr(profile, field)(name) for name in names]
                      for field in ('speed', 'acceleration', 'jerk')])
@@ -85,6 +91,12 @@ def plan_flip(settings_path, config, profile, measured, names):
 
     def height(tool):
         return min(points @ tool[2, :3] + tool[2, 3])
+
+    def check_pan_height(tool):
+        if np.min(pan_points @ tool[2, :3]) + tool[2, 3] < physical_floor - 1e-6:
+            raise ValueError('FLIP_PAN_BELOW_GROUND')
+
+    check_pan_height(initial)
 
     def solve(previous, target, posture):
         values = previous.copy()
@@ -112,7 +124,7 @@ def plan_flip(settings_path, config, profile, measured, names):
                                         max_nfev=45, ftol=2e-6, xtol=2e-6).x
         return values
 
-    def sample(knots):
+    def sample(knots, pivot_knot):
         spacing = np.max(np.abs(np.diff(knots, axis=0)) / caps[0], axis=1)
         progress = np.r_[0., np.cumsum(spacing + max(.5 * spacing.mean(), 1e-9))]
         progress /= progress[-1]
@@ -134,18 +146,22 @@ def plan_flip(settings_path, config, profile, measured, names):
                        for order, (data, limit) in enumerate(zip(derivatives, caps), 1)))
         count = int(np.ceil(duration / .01))
         times = np.linspace(0., duration, count + 1)
-        positions = spline(clock(times / duration))
+        progress_samples = clock(times / duration)
+        positions = spline(progress_samples)
         positions[0], positions[-1] = knots[0], knots[-1]
         if np.any(positions < lower - 1e-12) or np.any(positions > upper + 1e-12):
             raise ValueError('FLIP_JOINT_LIMIT')
         positions = np.clip(positions, lower, upper)
         samples = []
         minimum_height = min(height(initial), floor)
-        for stamp, values in zip(times, positions):
+        for stamp, values, u in zip(times, positions, progress_samples):
             tool, point, axis = state(values)
             if (np.linalg.norm(point - grasp_point) > config['grasp_position_tolerance_m'] or
                     np.arccos(np.clip(axis @ grasp_axis, -1., 1.)) > config['grasp_rotation_tolerance_rad']):
                 raise ValueError('FLIP_GRASP_CHANGED')
+            if u >= progress[pivot_knot] and np.linalg.norm((tool @ center)[:3] - dump_center) > center_tolerance:
+                raise ValueError('FLIP_DUMP_CENTER_UNREACHABLE')
+            check_pan_height(tool)
             clearance = height(tool)
             if clearance < minimum_height - 1e-6:
                 raise ValueError('FLIP_GROUND_CLEARANCE')
@@ -156,31 +172,43 @@ def plan_flip(settings_path, config, profile, measured, names):
         check(samples)
         return times.tolist(), positions.tolist()
 
-    # Only the dump endpoint is shared. Interpolate the held tool from this press.
+    # Adapt the demonstrated sweep to the measured grasp. Fade the start offset
+    # while moving sideways, then rotate about a fixed pan center for discharge.
     examples = np.asarray(recipe['dump_reference_rad'])
     example_progress = np.linspace(0., 1., len(examples))
     reference = start.copy()
+    reference[indices] = examples[0]
+    first = state(reference)[0]
     reference[indices] = examples[-1]
     dump = state(reference)[0]
-    orientations = Slerp([0., 1.], Rotation.from_matrix([initial[:3, :3], dump[:3, :3]]))
-    start_center, dump_center = (initial @ center)[:3], (dump @ center)[:3]
+    dump[:3, 3] = dump_center - dump[:3, :3] @ center[:3]
+    start_offset = ((initial - first) @ center)[:3]
+    rotation_offset = Rotation.from_matrix(initial[:3, :3] @ first[:3, :3].T).as_rotvec()
     start_height, dump_height = height(initial), height(dump)
+    fractions = np.linspace(0., 1., 25)
+    blend_start, pivot_start = .35, .69
     knots = [start]
-    for fraction in np.linspace(0., 1., 25)[1:]:
-        target = np.eye(4)
-        target[:3, :3] = orientations(fraction).as_matrix()
-        pan = (1. - fraction) * start_center + fraction * dump_center
+    for fraction in fractions[1:]:
+        example = np.array([np.interp(fraction, example_progress, joint) for joint in examples.T])
+        reference[indices] = example
+        nominal = state(reference)[0]
+        offset_weight = max(0., 1. - fraction / .72)**2
+        target = nominal.copy()
+        target[:3, :3] = Rotation.from_rotvec(offset_weight * rotation_offset).as_matrix() @ nominal[:3, :3]
+        pan = (nominal @ center)[:3] + offset_weight * start_offset
+        u = np.clip((fraction - blend_start) / (pivot_start - blend_start), 0., 1.)
+        blend = u*u*(3. - 2.*u)
+        pan = (1. - blend) * pan + blend * dump_center
         target[:3, 3] = pan - target[:3, :3] @ center[:3]
-        # Interpolate the bottom edge's height as the rotating pan changes orientation.
-        target[2, 3] += (1. - fraction)*start_height + fraction*dump_height - height(target)
-        # The demonstration guides elbow and wrist posture without adding a tool waypoint.
+        if fraction < pivot_start:
+            clearance = min(floor, (1. - fraction)*start_height + fraction*dump_height)
+            target[2, 3] += max(0., clearance - height(target))
         posture = start.copy()
-        example = [np.interp(fraction, example_progress, joint) for joint in examples.T]
         posture[indices] = example + (1. - fraction) * (start[indices] - examples[0])
         knots.append(solve(knots[-1], target, posture))
 
     arrived = state(knots[-1])[0]
-    if (np.linalg.norm((arrived @ center)[:3] - dump_center) > config['grasp_position_tolerance_m']
+    if (np.linalg.norm((arrived @ center)[:3] - dump_center) > center_tolerance
             or Rotation.from_matrix(dump[:3, :3].T @ arrived[:3, :3]).magnitude() > config['grasp_rotation_tolerance_rad']):
         raise ValueError('FLIP_POSE_UNREACHABLE')
-    return sample(knots)
+    return sample(knots, np.searchsorted(fractions, pivot_start))
