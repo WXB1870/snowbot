@@ -440,7 +440,7 @@ def interactive_replay(args, parser):
         'scooped': '侧前铲完成，输入 3 后按 Enter 翻倒，或直接按 Enter 回到侧前铲初始位；q 退出',
         'dumped': '翻倒完成，直接按 Enter 连续退回侧前铲初始位；q 退出',
     }
-    short_library = args.library.parent.parent/'primitive-library-1430/manifest.json'
+    short_library = args.library.parent.parent/'primitive-library-1450/manifest.json'
     short = json.loads(short_library.read_text()) if short_library.is_file() else None
     short_mode = args.library.resolve() == short_library.resolve()
     at_loading_pose = node == manifest['preparation']['goal_node']
@@ -449,15 +449,15 @@ def interactive_replay(args, parser):
                         and manifest['nodes'][node] == short['nodes'][short['preparation']['goal_node']])
     commands['short_ready'] = {'4': ('Push', 'short_pushed')}
     commands['short_pushed'] = {'': ('PushReverse', 'short_ready')}
-    prompts['short_ready'] = '143 cm 铲：输入 4 前推，q 退出'
-    prompts['short_pushed'] = '143 cm 前推完成，按 Enter 用短铲轨迹拉回；q 退出'
+    prompts['short_ready'] = '145 cm 铲：输入 4 前推，q 退出'
+    prompts['short_pushed'] = '145 cm 前推完成，按 Enter 用短铲轨迹拉回；q 退出'
     if short_mode:
         if args.tool_id != manifest['tool_id']:
             raise ValueError('REPLAY_TOOL_ID_MISMATCH')
         state = 'short_ready'
     elif can_select_short:
         commands['ready']['4'] = ('Push', 'short_pushed')
-        prompts['ready'] = '按已装铲具选择：149.5 cm 输入 1 前推或 2 侧前铲；143 cm 输入 4 前推；q 退出'
+        prompts['ready'] = '按已装铲具选择：149.5 cm 输入 1 前推或 2 侧前铲；145 cm 输入 4 前推；q 退出'
     while True:
         try:
             choice = input('\n等待输入（'+prompts[state]+'）：').strip()
@@ -496,7 +496,7 @@ def main(argv=None):
     parser.add_argument('--library', type=Path, required=True)
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument('--action', choices=('Push', 'SideScoop', 'Flip', 'Home', 'Prepare'))
-    selection.add_argument('--interactive', action='store_true', help='Staged replay menu; 4 selects the 143 cm push when available')
+    selection.add_argument('--interactive', action='store_true', help='Staged replay menu; 4 selects the 145 cm push when available')
     parser.add_argument('--from-node', help='Offline route preview from a certified node; default home node')
     parser.add_argument('--speed', type=float, default=1., help='0 < speed <= 1; scales certified timing')
     parser.add_argument('--waist-lead', type=float, help='Waist command lead in real seconds; default from validated library')

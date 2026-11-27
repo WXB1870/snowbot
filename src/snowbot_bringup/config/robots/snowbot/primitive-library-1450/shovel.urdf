@@ -1,10 +1,10 @@
 <?xml version='1.0' encoding='utf-8'?>
-<robot name="replay_shovel_1430">
+<robot name="replay_shovel_1450">
   <link name="shovel_tool">
     <collision name="shaft">
-      <origin xyz="-0.1415164297869 0 0.47922671086758" rpy="0 -0.2871408106 -0" />
+      <origin xyz="-0.13868431719386 0 0.46963613537597" rpy="0 -0.2871408106 -0" />
       <geometry>
-        <cylinder radius="0.018" length="1.0006299178452454" />
+        <cylinder radius="0.018" length="1.0206299178452454" />
       </geometry>
     </collision>
     <collision name="d_handle_crossbar">
@@ -62,25 +62,25 @@
       </geometry>
     </collision>
     <collision name="pan_bottom">
-      <origin xyz="0.00017839980594399 0 -0.00060412748920564" rpy="0.0 0.6226064627670098 0.0" />
+      <origin xyz="0.0058426249920238 0 -0.019785278472433" rpy="0.0 0.6226064627670098 0.0" />
       <geometry>
         <mesh filename="package://snowbot_description/meshes/collision/held_shovel/g099-curved/pan_bottom.stl" />
       </geometry>
     </collision>
     <collision name="pan_side_minus">
-      <origin xyz="0.00017839980594399 0 -0.00060412748920564" rpy="0.0 0.6226064627670098 0.0" />
+      <origin xyz="0.0058426249920238 0 -0.019785278472433" rpy="0.0 0.6226064627670098 0.0" />
       <geometry>
         <mesh filename="package://snowbot_description/meshes/collision/held_shovel/g099-curved/pan_side_minus.stl" />
       </geometry>
     </collision>
     <collision name="pan_side_plus">
-      <origin xyz="0.00017839980594399 0 -0.00060412748920564" rpy="0.0 0.6226064627670098 0.0" />
+      <origin xyz="0.0058426249920238 0 -0.019785278472433" rpy="0.0 0.6226064627670098 0.0" />
       <geometry>
         <mesh filename="package://snowbot_description/meshes/collision/held_shovel/g099-curved/pan_side_plus.stl" />
       </geometry>
     </collision>
     <collision name="pan_back">
-      <origin xyz="0.00017839980594399 0 -0.00060412748920564" rpy="0.0 0.6226064627670098 0.0" />
+      <origin xyz="0.0058426249920238 0 -0.019785278472433" rpy="0.0 0.6226064627670098 0.0" />
       <geometry>
         <mesh filename="package://snowbot_description/meshes/collision/held_shovel/g099-curved/pan_back.stl" />
       </geometry>
