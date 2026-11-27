@@ -57,7 +57,7 @@ def execute(args, plan):
     import rclpy
     from rclpy.signals import SignalHandlerOptions
     from rclpy.qos import qos_profile_sensor_data
-    from bindu_interfaces.msg import ExecutionState, MotionCommand, RuntimeEvent
+    from bindu_interfaces.msg import ExecutionState, GripperState, MotionCommand, RuntimeEvent
     from bindu_interfaces.srv import Lease, SubmitMotion, ControlExecution, GripperControl
     from std_srvs.srv import Trigger
     from bindu_runtime.robot_setup import RobotSetup
@@ -116,7 +116,20 @@ def execute(args, plan):
         return callback
 
     node.create_subscription(ExecutionState, ns+'/execution/state', receive('state'), 10)
+    def gripper_state(msg):
+        key = 'gripper_'+msg.side
+        signature = (msg.epoch, msg.state, msg.code)
+        previous = latest.get(key)
+        if previous is None or signature != previous[0]:
+            when = msg.stamp.sec+msg.stamp.nanosec*1e-9
+            latest[key] = (signature, when)
+            record('gripper_state', side=msg.side, epoch=msg.epoch, state=msg.state, code=msg.code, stamp=when)
+    node.create_subscription(GripperState, ns+'/gripper/state', gripper_state, 10)
     def event(msg):
+        if msg.state == 'GRIPPER_STOP_DETAIL':
+            detail = json.loads(msg.code)
+            latest['gripper_stop'] = detail
+            record('gripper_stop', **detail)
         if msg.task_id == task:
             record('event', state=msg.state, code=msg.code)
             if msg.state == 'REPLAY_RESULT':
@@ -171,6 +184,7 @@ def execute(args, plan):
                 call(gripper_control, GripperControl.Request(operation=operation, side=side,
                     lease_id=lease.lease_id, epoch=lease.epoch, sequence=sequence,
                     stamp=stamp(self.ros()), valid_for=gripper_config['command_ttl'], load_state='unknown'))
+            failure = None
             try:
                 command('authorize_direct')
                 for side in ('left', 'right'):
@@ -183,9 +197,27 @@ def execute(args, plan):
                         call(gripper_leases, Lease.Request(operation='renew', lease_id=lease.lease_id, epoch=lease.epoch))
                         renewed = self.steady()
                     rclpy.spin_once(node, timeout_sec=.005)
+            except BaseException as exc:
+                failure = exc
+                detail = latest.get('gripper_stop', {})
+                if str(exc) == 'GRIPPER_STALE_LEASE':
+                    if detail.get('stamp', 0.) >= confirmed_at:
+                        raise RuntimeError('GRIPPER_STOP_UNCONFIRMED:'+detail['reason']) from exc
+                    for side in ('left','right'):
+                        observed = latest.get('gripper_'+side)
+                        if observed and observed[1] >= confirmed_at:
+                            (epoch, state, code), _ = observed
+                            if epoch in (lease.epoch, lease.epoch+1) and state in ('STOPPING','CANCELED','FAULT'):
+                                raise RuntimeError(f'GRIPPER_STALE_LEASE: {side} {state} {code}') from exc
+                raise
             finally:
-                released = call(gripper_leases, Lease.Request(operation='release', lease_id=lease.lease_id, epoch=lease.epoch))
-                record('gripper_release', operation=operation, epoch=released.epoch)
+                try:
+                    released = call(gripper_leases, Lease.Request(operation='release', lease_id=lease.lease_id, epoch=lease.epoch))
+                    record('gripper_release', operation=operation, epoch=released.epoch)
+                except RuntimeError as exc:
+                    record('gripper_release_failed', operation=operation, error=str(exc))
+                    if failure is None:
+                        raise
             q, v = self.state()
             record('grippers', operation=operation, measured_q_rad={n:q[n] for n in ('arm_l_joint_8', 'arm_r_joint_8')})
             if operation == 'close':

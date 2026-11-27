@@ -219,7 +219,7 @@ class GripperOnlyTests(unittest.TestCase):
                     valid_mask=0, status=[])
             session.observe(msg)
         def health():
-            session.require_observation()
+            session.require_observation(self.core.cfg['feedback_max_age'])
             session.require_gripper_freshness()
             return self.health
         sample()
@@ -262,7 +262,11 @@ class GripperOnlyTests(unittest.TestCase):
         self.start_both_with_cached_feedback()
         self.clock += .085
         self.core.tick()
-        self.clock += .016
+        self.clock += .085
+        self.core.tick()
+        self.assertFalse(self.core.fault)
+        self.assertEqual(len(self.sent),2)
+        self.clock += .031
         self.core.tick()
         self.assertIn('GRIPPER_STOP_UNCONFIRMED',self.core.fault)
         self.assertEqual(len(self.sent),2)

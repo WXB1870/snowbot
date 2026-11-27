@@ -1,7 +1,9 @@
 """Native Snowbot gripper commands; measured state comes from PositionObservation."""
 from collections import deque
+from concurrent.futures import TimeoutError as FutureTimeout
 import json
 import math
+import os
 import time
 from pathlib import Path
 from std_msgs.msg import String
@@ -32,7 +34,8 @@ class GripperCollisionGuard:
         self.identity = np.eye(4)
         self.checkers = {}
         for side, link in (('left', 'arm_l_link_8'), ('right', 'arm_r_link_8')):
-            finger = dict(recipe, left_grip_in_tool_m=grip[:3], moving_collision_links=[link])
+            finger = dict(recipe, left_grip_in_tool_m=grip[:3], moving_collision_links=[link],
+                          independent_revolute_joints=[JOINTS[side],JOINTS['right' if side == 'left' else 'left']])
             self.checkers[side] = make_collision_checker(robot.display_urdf, finger, tool_present=False,
                                                          validation_only=True)
 
@@ -44,8 +47,18 @@ class GripperCollisionGuard:
             raise RuntimeError('GRIPPER_COLLISION_STATE_NONFINITE')
         steps = max(1, math.ceil(abs(position-start) / self.interval))
         other_steps = math.ceil(abs(other_target-measured[other]) / self.interval)
+        self.check_rows(side, position, measured, other_target, steps, other_steps, range(other_steps+1), deadline)
+
+    def check_rows(self, side, position, measured, other_target, steps, other_steps, rows, deadline):
+        joint = JOINTS[side]
+        other = JOINTS['left' if side == 'right' else 'right']
+        start = measured[joint]
         # Independent actuators can reach their in-flight endpoints at different times.
-        for j in range(other_steps+1):
+        if other_steps and self.checkers[side].disjoint_sweeps(measured):
+            # Only the opposing leaf moves with its opening. All remaining pairs
+            # depend on this finger alone, so one complete row covers their sweep.
+            rows = (0,) if 0 in rows else ()
+        for j in rows:
             opposite = measured[other] + (other_target-measured[other])*j/max(1, other_steps)
             samples = []
             for i in range(steps+1):
@@ -56,6 +69,73 @@ class GripperCollisionGuard:
                 self.checkers[side](samples, deadline=deadline)
             except (ValueError, TimeoutError) as exc:
                 raise RuntimeError(str(exc)) from exc
+
+
+def _init_collision_worker(robot_path):
+    from bindu_runtime.robot_setup import RobotSetup
+    global _worker_guard
+    _worker_guard = GripperCollisionGuard(RobotSetup.load(robot_path))
+
+
+def _collision_worker_ready():
+    return _worker_guard.interval, _worker_guard.required_mask
+
+
+def _check_collision_rows(*args):
+    _worker_guard.check_rows(*args)
+
+
+class ParallelGripperGuard:
+    """Dedicated geometry processes; only the adapter can publish an accepted command."""
+    def __init__(self, robot_path):
+        from concurrent.futures import ProcessPoolExecutor
+        from multiprocessing import get_context
+        count = min(4, len(os.sched_getaffinity(0)))
+        self.workers = []
+        try:
+            ready = []
+            for _ in range(count):
+                pool = ProcessPoolExecutor(1, mp_context=get_context('spawn'),
+                                           initializer=_init_collision_worker, initargs=(robot_path,))
+                self.workers.append(pool)
+                ready.append(pool.submit(_collision_worker_ready))
+            for future in ready:
+                self.interval, self.required_mask = future.result()
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        for pool in self.workers:
+            pool.shutdown(wait=False, cancel_futures=True)
+        self.workers.clear()
+
+    def check(self, side, position, measured, other_target, deadline):
+        joint = JOINTS[side]
+        other = JOINTS['left' if side == 'right' else 'right']
+        if not all(math.isfinite(v) for v in (position, other_target, measured[joint], measured[other])):
+            raise RuntimeError('GRIPPER_COLLISION_STATE_NONFINITE')
+        steps = max(1, math.ceil(abs(position-measured[joint]) / self.interval))
+        other_steps = math.ceil(abs(other_target-measured[other]) / self.interval)
+        rows = other_steps+1
+        count = min(rows, len(self.workers))
+        if not count:
+            raise RuntimeError('GRIPPER_COLLISION_WORKERS_STOPPED')
+        futures = []
+        try:
+            for i in range(count):
+                part = range(rows*i//count, rows*(i+1)//count)
+                futures.append(self.workers[i].submit(_check_collision_rows,side,position,measured,
+                                                      other_target,steps,other_steps,part,deadline))
+            for future in futures:
+                future.result(timeout=max(0.,deadline-time.perf_counter()))
+            if time.perf_counter() >= deadline:
+                raise TimeoutError()
+        except (TimeoutError, FutureTimeout) as exc:
+            raise RuntimeError('GEOMETRY_VALIDATION_BUDGET') from exc
+        finally:
+            for future in futures:
+                future.cancel()
 
 
 class SnowbotGrippers:
@@ -83,8 +163,7 @@ class SnowbotGrippers:
         self.collision_guard = None
         if self.publishers and cfg.get('collision_robot_config'):
             from bindu_contracts.resources import resource_file
-            from bindu_runtime.robot_setup import RobotSetup
-            self.collision_guard = GripperCollisionGuard(RobotSetup.load(resource_file(cfg['collision_robot_config'])))
+            self.collision_guard = ParallelGripperGuard(resource_file(cfg['collision_robot_config']))
         self.core = GripperController(node.profile, cfg, self.send, self.health, node.now, self.arms_idle,
                                       enabled=enabled, require_driver_ack=False,
                                       runtime_parameters=getattr(devices,'runtime_parameters',None))
@@ -119,7 +198,7 @@ class SnowbotGrippers:
 
     def health(self):
         sides = self.core.feedback_sides()
-        obs = self.devices.health.require_observation()
+        obs = self.devices.health.require_observation(self.core.cfg['feedback_max_age'])
         for side, slot in (('left', 7), ('right', 15)):
             if side not in sides:
                 continue
@@ -163,7 +242,7 @@ class SnowbotGrippers:
                 if pending and self.core.channels[other]['state'] in ('MOVING', 'STOPPING'):
                     target = pending[0]
                 guard.check(side, position, measured, target, time.perf_counter()+self.node.profile.control_period)
-                self.devices.health.require_observation()
+                self.devices.health.require_observation(self.core.cfg['feedback_max_age'])
                 self.devices.health.require_gripper_freshness()
         values = native_command(position, cfg)
         self.publishers[side].publish(self.devices.array_type(data=values))
@@ -258,8 +337,12 @@ class SnowbotGrippers:
 
     def stop(self):
         if self.core:
-            self.core.stop('GRIPPER_SHUTDOWN', revoke=True)
-            self.log_stop_failure()
+            try:
+                self.core.stop('GRIPPER_SHUTDOWN', revoke=True)
+                self.log_stop_failure()
+            finally:
+                if self.collision_guard is not None:
+                    self.collision_guard.close()
 
     @property
     def stopping(self):
