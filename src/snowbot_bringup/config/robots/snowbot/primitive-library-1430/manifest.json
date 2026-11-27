@@ -1,0 +1,186 @@
+{
+  "schema_version": 1,
+  "kinematic_sha256": "26f3df22b1e77754a8544d8e1ab24572d0a78d794b56653d35721ae2e10f6c6a",
+  "posture_reference_margin_rad": 0.027453292519943294,
+  "grasp": {
+    "shaft_separation_m": -0.42000000000000004,
+    "bar_separation_m": 0.015000000000000001,
+    "max_position_error_m": 0.04,
+    "max_axis_error_rad": 0.17453292519943295,
+    "left_frame": "arm_l_ft_sensor",
+    "left_grip_in_flange_m": [
+      0.119,
+      0.0085,
+      0.0
+    ],
+    "left_axis_in_flange": [
+      3.5504620122549835e-09,
+      1.9112149397293896e-08,
+      0.9999999999999997
+    ],
+    "right_frame": "arm_r_ft_sensor",
+    "right_grip_in_flange_m": [
+      0.119,
+      -0.0085,
+      0.0
+    ],
+    "right_axis_in_flange": [
+      2.185458702923424e-16,
+      -8.523361834480354e-17,
+      0.9999999999999992
+    ]
+  },
+  "preparation": {
+    "action": "Prepare",
+    "tool_present": false,
+    "start": "fresh measured joints",
+    "goal_node": "A:ready",
+    "path_checked_before_lease": true,
+    "minimum_duration_s": 2.0
+  },
+  "waist_lead_s": 0.0,
+  "requires_prepared_start": true,
+  "transition_hold_s": 0.0,
+  "tool_id": "g099-half-bend-1430-touch",
+  "paired_tool_id": "g099-half-bend-1495-touch",
+  "held_tool_urdf": "shovel.urdf",
+  "validation_passed": true,
+  "transition_validation_passed": true,
+  "physical_robot_motion_executed": false,
+  "actions": {
+    "Push": {
+      "targets": "Push.json.gz",
+      "sha256": "32e3a5227d4b8c6bd10ebbc3bf4483407ec75b2097f9e964d87bd7e629a914ad",
+      "duration_s": 1.8800000000000001,
+      "start_node": "Push:start",
+      "end_node": "Push:end"
+    }
+  },
+  "transfers": {
+    "ReadyToSide": {
+      "targets": "ReadyToSide.json.gz",
+      "sha256": "b8312471524e2d2cac807f4e2788c4d2bf9f55e8911c7c8bafdc5f962c4ab029",
+      "duration_s": 1.46,
+      "start_node": "A:ready",
+      "end_node": "Approach:mid"
+    },
+    "BridgeReverse": {
+      "targets": "BridgeReverse.json.gz",
+      "sha256": "17abc739a392a2cc157fe346d6decbfbd39009256cecafbac26db74652ac46da",
+      "duration_s": 1.98,
+      "start_node": "Approach:mid",
+      "end_node": "Push:start"
+    },
+    "PushReverse": {
+      "targets": "PushReverse.json.gz",
+      "sha256": "830dd7c98db96589fda5c2fd4196adb5e6db7e451c0b9602a26e02824c1f017d",
+      "duration_s": 3.3,
+      "start_node": "Push:end",
+      "end_node": "Push:start"
+    }
+  },
+  "home_node": "Push:start",
+  "nodes": {
+    "A:ready": [
+      -0.2350928742238524,
+      0.23308980642050695,
+      -0.40218784279527603,
+      0.5876814537159302,
+      0.03709946134534665,
+      -1.3807791048885028,
+      -2.0334726141918096,
+      0.37851056929661986,
+      0.5220833660512779,
+      0.6918175137714978,
+      -0.27777735376753454,
+      -0.924659043278303,
+      0.3382378418399933,
+      0.09330130410076307,
+      0.11877411597282492,
+      0.06428237849994456
+    ],
+    "Approach:mid": [
+      0.10060142931468129,
+      -0.004621320174145819,
+      -0.3647726669698054,
+      0.12605197107820465,
+      0.31786482236025565,
+      -1.1771571640454572,
+      -2.0471831003304533,
+      0.16934120637584307,
+      1.267132446782257,
+      0.21309230077784172,
+      -0.5699517966696519,
+      -0.44509890291636106,
+      0.3342194105912155,
+      0.18342622443233667,
+      0.08883704487940844,
+      0.8180474091910102
+    ],
+    "Push:start": [
+      0.18301767202834118,
+      -0.05719986998551176,
+      -0.24339734842980285,
+      0.13952697945180612,
+      0.9727807776461626,
+      -0.9615469741413555,
+      -0.9753977821454497,
+      0.5906269876409612,
+      1.0008966052293555,
+      0.1892653884907685,
+      -0.3135278833785192,
+      -0.4527144041670267,
+      -0.13913165443290917,
+      0.12199153584636414,
+      -0.42544509162718563,
+      0.735277288286618
+    ],
+    "Push:end": [
+      0.25410224432936973,
+      0.3202167401809387,
+      -1.0445917114888508,
+      0.03145329251995264,
+      0.9777067241533106,
+      -0.4304535828967599,
+      -1.4135586953811285,
+      0.7918229753528745,
+      0.8459824308786934,
+      0.9857298729012481,
+      -0.36439570535197474,
+      -0.8756448522961052,
+      -0.7763874934909779,
+      0.46088124369086697,
+      -0.7724256037524989,
+      0.15089453025872662
+    ]
+  },
+  "edges": [
+    {
+      "segment": "ReadyToSide",
+      "from": "A:ready",
+      "to": "Approach:mid"
+    },
+    {
+      "segment": "BridgeReverse",
+      "from": "Approach:mid",
+      "to": "Push:start"
+    },
+    {
+      "segment": "Push",
+      "from": "Push:start",
+      "to": "Push:end"
+    },
+    {
+      "segment": "PushReverse",
+      "from": "Push:end",
+      "to": "Push:start"
+    }
+  ],
+  "contact_target": {
+    "ground_z_in_base_m": -0.1999982893466955,
+    "working_stroke_clearance_m": 0.0,
+    "shaft_elevation_at_push_start_deg": 63.54810666,
+    "pan_bend_deg": 35.67272261,
+    "upright_handle_top_to_tip_m": 1.43
+  }
+}

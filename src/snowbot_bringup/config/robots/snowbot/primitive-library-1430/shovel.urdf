@@ -1,0 +1,101 @@
+<?xml version='1.0' encoding='utf-8'?>
+<robot name="replay_shovel_1430">
+  <link name="shovel_tool">
+    <collision name="shaft">
+      <origin xyz="-0.1415164297869 0 0.47922671086758" rpy="0 -0.2871408106 -0" />
+      <geometry>
+        <cylinder radius="0.018" length="1.0006299178452454" />
+      </geometry>
+    </collision>
+    <collision name="d_handle_crossbar">
+      <origin xyz="-0.3398535112 -0.025 1.150869059" rpy="-1.570796327 -1.570796327 0" />
+      <geometry>
+        <cylinder radius="0.018" length="0.22" />
+      </geometry>
+    </collision>
+    <collision name="d_handle_minus_0">
+      <origin xyz="-0.3363133704 -0.1374375 1.13888084" rpy="-2.949009376 0.2871408106 3.141592654" />
+      <geometry>
+        <cylinder radius="0.012" length="0.02547087798" />
+      </geometry>
+    </collision>
+    <collision name="d_handle_minus_1">
+      <origin xyz="-0.3249849201 -0.1334375 1.100518538" rpy="2.911642381 0.2871408106 3.141592654" />
+      <geometry>
+        <cylinder radius="0.012" length="0.05648686241" />
+      </geometry>
+    </collision>
+    <collision name="d_handle_minus_2">
+      <origin xyz="-0.3072842163 -0.106625 1.040577441" rpy="2.894321909 -0.5455468006 1.570796327" />
+      <geometry>
+        <cylinder radius="0.012" length="0.08099729934" />
+      </geometry>
+    </collision>
+    <collision name="d_handle_minus_3">
+      <origin xyz="-0.2902915408 -0.043125 0.9830339879" rpy="2.99907159 -1.063377062 1.570796327" />
+      <geometry>
+        <cylinder radius="0.012" length="0.09969484691" />
+      </geometry>
+    </collision>
+    <collision name="d_handle_plus_0">
+      <origin xyz="-0.3363133704 0.0905625 1.13888084" rpy="2.879866463 -0.4344328233 1.570796327" />
+      <geometry>
+        <cylinder radius="0.012" length="0.02736358209" />
+      </geometry>
+    </collision>
+    <collision name="d_handle_plus_1">
+      <origin xyz="-0.3249849201 0.0965625 1.100518538" rpy="3.125684905 0.2871408106 3.141592654" />
+      <geometry>
+        <cylinder radius="0.012" length="0.05500695979" />
+      </geometry>
+    </collision>
+    <collision name="d_handle_plus_2">
+      <origin xyz="-0.3072842163 0.085375 1.040577441" rpy="2.869473071 0.3333945742 1.570796327" />
+      <geometry>
+        <cylinder radius="0.012" length="0.07376016879" />
+      </geometry>
+    </collision>
+    <collision name="d_handle_plus_3">
+      <origin xyz="-0.2902915408 0.036875 0.9830339879" rpy="2.981989567 0.9942745417 1.570796327" />
+      <geometry>
+        <cylinder radius="0.012" length="0.08910141694" />
+      </geometry>
+    </collision>
+    <collision name="pan_bottom">
+      <origin xyz="0.00017839980594399 0 -0.00060412748920564" rpy="0.0 0.6226064627670098 0.0" />
+      <geometry>
+        <mesh filename="package://snowbot_description/meshes/collision/held_shovel/g099-curved/pan_bottom.stl" />
+      </geometry>
+    </collision>
+    <collision name="pan_side_minus">
+      <origin xyz="0.00017839980594399 0 -0.00060412748920564" rpy="0.0 0.6226064627670098 0.0" />
+      <geometry>
+        <mesh filename="package://snowbot_description/meshes/collision/held_shovel/g099-curved/pan_side_minus.stl" />
+      </geometry>
+    </collision>
+    <collision name="pan_side_plus">
+      <origin xyz="0.00017839980594399 0 -0.00060412748920564" rpy="0.0 0.6226064627670098 0.0" />
+      <geometry>
+        <mesh filename="package://snowbot_description/meshes/collision/held_shovel/g099-curved/pan_side_plus.stl" />
+      </geometry>
+    </collision>
+    <collision name="pan_back">
+      <origin xyz="0.00017839980594399 0 -0.00060412748920564" rpy="0.0 0.6226064627670098 0.0" />
+      <geometry>
+        <mesh filename="package://snowbot_description/meshes/collision/held_shovel/g099-curved/pan_back.stl" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="left_grip_frame" />
+  <joint name="left_grip_reference" type="fixed">
+    <parent link="shovel_tool" />
+    <child link="left_grip_frame" />
+    <origin xyz="-0.3398535112 -0.025 1.150869059" rpy="1.570796327 -1.283655516 3.141592654" />
+  </joint>
+  <link name="right_grip_frame" />
+  <joint name="right_grip_reference" type="fixed">
+    <parent link="shovel_tool" />
+    <child link="right_grip_frame" />
+    <origin xyz="-0.2209047823 0 0.7480648883" rpy="-0.2871408106 -0 1.570796327" />
+  </joint>
+</robot>

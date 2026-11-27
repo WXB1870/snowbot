@@ -21,6 +21,29 @@ from snowbot_teleop.replay import (
 )
 
 
+def replay_collision_checker(robot, recipe, manifest, library):
+    from bindu_kinematics.tool_geometry import make_collision_checker
+
+    override = manifest.get('held_tool_urdf')
+    if not override:
+        return make_collision_checker(robot.display_urdf, recipe, tool_present=True, validation_only=True)
+
+    # Inherit the site's active body pairs and grasp calibration. Only the mounted tool differs.
+    import tempfile
+    from bindu_contracts.resources import resource_file
+    policy = json.loads(resource_file(recipe.get('collision_pair_policy') or
+        'package://snowbot_description/config/held_shovel_collisions.json').read_text())
+    policy['tool']['urdf'] = str(resource_file(override, owner=library))
+    with tempfile.TemporaryDirectory(prefix='snowbot-replay-tool-') as directory:
+        selected = Path(directory)/'collision-pairs.json'
+        selected.write_text(json.dumps(policy))
+        checker = make_collision_checker(robot.display_urdf, dict(recipe, collision_pair_policy=str(selected)),
+                                         tool_present=True, validation_only=True)
+        if not getattr(checker, 'collision_pairs', ()):
+            raise ValueError('REPLAY_COLLISION_PAIR_POLICY_REQUIRED')
+        return checker
+
+
 def confirm_prepare_grippers(port, operation):
     message = ('Prepare 已到位；按 Enter 打开双爪以装夹雪铲：' if operation == 'open' else
                '装夹雪铲后按 Enter 关闭双爪：')
@@ -201,14 +224,13 @@ def execute(args, plan):
             record('trajectory', identity=self.replay_identity, joint_names=list(NAMES),
                    sample_period_s=timing['period_s'], stage='prepared_reference')
             recipe = tool_config['demo']
-            check_held = not empty_handed and recipe.get('collision_pair_policy')
+            check_held = not empty_handed and (manifest.get('held_tool_urdf') or recipe.get('collision_pair_policy'))
             if check_held:
                 import numpy as np
-                from bindu_kinematics.tool_geometry import make_collision_checker
                 context = self.collision_context
                 recipe = dict(recipe, left_grip_in_tool_m=(np.linalg.inv(np.array(tool_config['left_to_tool']).reshape(4,4))
                               @ np.r_[recipe['grip_offset_m'], 1.])[:3].tolist())
-                checker = make_collision_checker(robot.display_urdf, recipe, tool_present=True, validation_only=True)
+                checker = replay_collision_checker(robot, recipe, manifest, args.library)
                 samples = []
                 # The selected policy reconstructs the shovel from the two hand frames.
                 identity = np.eye(4)
@@ -386,6 +408,24 @@ def interactive_replay(args, parser):
         'scooped': '侧前铲完成，输入 3 后按 Enter 翻倒，或直接按 Enter 回到侧前铲初始位；q 退出',
         'dumped': '翻倒完成，直接按 Enter 连续退回侧前铲初始位；q 退出',
     }
+    short_library = args.library.parent.parent/'primitive-library-1430/manifest.json'
+    short = json.loads(short_library.read_text()) if short_library.is_file() else None
+    short_mode = args.library.resolve() == short_library.resolve()
+    at_loading_pose = node == manifest['preparation']['goal_node']
+    can_select_short = (short and short.get('validation_passed') and short.get('transition_validation_passed')
+                        and short['paired_tool_id'] == args.tool_id == manifest['tool_id'] and at_loading_pose
+                        and manifest['nodes'][node] == short['nodes'][short['preparation']['goal_node']])
+    commands['short_ready'] = {'4': ('Push', 'short_pushed')}
+    commands['short_pushed'] = {'': ('PushReverse', 'short_ready')}
+    prompts['short_ready'] = '143 cm 铲：输入 4 前推，q 退出'
+    prompts['short_pushed'] = '143 cm 前推完成，按 Enter 用短铲轨迹拉回；q 退出'
+    if short_mode:
+        if args.tool_id != manifest['tool_id']:
+            raise ValueError('REPLAY_TOOL_ID_MISMATCH')
+        state = 'short_ready'
+    elif can_select_short:
+        commands['ready']['4'] = ('Push', 'short_pushed')
+        prompts['ready'] = '按已装铲具选择：149.5 cm 输入 1 前推或 2 侧前铲；143 cm 输入 4 前推；q 退出'
     while True:
         try:
             choice = input('\n等待输入（'+prompts[state]+'）：').strip()
@@ -398,6 +438,18 @@ def interactive_replay(args, parser):
             continue
         action, following = commands[state][choice]
         selected = argparse.Namespace(**vars(args))
+        if choice == '4' and not short_mode:
+            short_mode = True
+            manifest = short
+            items = manifest['transfers'] | manifest['actions']
+            node = manifest['preparation']['goal_node']
+        if short_mode:
+            selected.library = short_library
+            selected.tool_id = manifest['tool_id']
+        elif '4' in commands['ready']:
+            # Returning to a long-tool start does not remount a different shovel.
+            del commands['ready']['4']
+            prompts['ready'] = '149.5 cm 铲：输入 1 前推或 2 侧前铲；q 退出'
         selected.action, selected.from_node = action, node
         selected.transition_hold_s = 0.
         selected.output = args.output_dir/(time.strftime('%Y%m%d-%H%M%S')+'-'+
@@ -412,7 +464,7 @@ def main(argv=None):
     parser.add_argument('--library', type=Path, required=True)
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument('--action', choices=('Push', 'SideScoop', 'Flip', 'Home', 'Prepare'))
-    selection.add_argument('--interactive', action='store_true', help='Staged 1/2/3 actions; empty Enter returns after each action')
+    selection.add_argument('--interactive', action='store_true', help='Staged replay menu; 4 selects the 143 cm push when available')
     parser.add_argument('--from-node', help='Offline route preview from a certified node; default home node')
     parser.add_argument('--speed', type=float, default=1., help='0 < speed <= 1; scales certified timing')
     parser.add_argument('--waist-lead', type=float, help='Waist command lead in real seconds; default from validated library')
