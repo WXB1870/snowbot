@@ -35,7 +35,9 @@ def geometry(settings_path, urdf):
 
 def plan_flip(settings_path, config, profile, measured, names):
     from bindu_kinematics.bimanual import dual_grip_basis
-    from scipy.interpolate import make_interp_spline
+    from scipy.integrate import cumulative_trapezoid
+    from scipy.interpolate import CubicSpline, make_interp_spline
+    from scipy.ndimage import gaussian_filter1d, maximum_filter1d
     from scipy.optimize import least_squares
     from scipy.spatial.transform import Rotation
 
@@ -134,19 +136,36 @@ def plan_flip(settings_path, config, profile, measured, names):
         def clock(t):
             return t**3 * (10. - 15.*t + 6.*t**2)
 
-        t = np.linspace(0., 1., 501)
-        u = clock(t)
-        du = (30.*t**2*(1.-t)**2)[:, None]
-        ddu = (60.*t*(1.-t)*(1.-2.*t))[:, None]
-        dddu = (60. - 360.*t + 360.*t**2)[:, None]
-        first, second, third = (spline(u, order) for order in (1, 2, 3))
-        derivatives = (first*du, second*du**2 + first*ddu,
-                       third*du**3 + 3.*second*du*ddu + first*dddu)
-        duration = max(recipe['dump_seconds'], 1.23 * max(np.max(abs(data) / limit)**(1 / order)
-                       for order, (data, limit) in enumerate(zip(derivatives, caps), 1)))
+        def derivatives(t):
+            u = clock(t)
+            du = (30.*t**2*(1.-t)**2)[:, None]
+            ddu = (60.*t*(1.-t)*(1.-2.*t))[:, None]
+            dddu = (60. - 360.*t + 360.*t**2)[:, None]
+            first, second, third = (spline(u, order) for order in (1, 2, 3))
+            return (first*du, second*du**2 + first*ddu,
+                    third*du**3 + 3.*second*du*ddu + first*dddu)
+
+        # Allocate time locally: a tight wrist or waist turn slows its neighbourhood.
+        grid = np.linspace(0., 1., 1001)
+        demand = np.maximum.reduce([np.max(abs(d) / cap, axis=1)**(1. / order)
+                                    for order, (d, cap) in enumerate(zip(derivatives(grid), caps), 1)])
+        density = np.maximum(demand, max(.23 * demand.max(), 1e-9))
+        width = 45  # 4.5% of the normalized motion on either side of a peak.
+        density = gaussian_filter1d(maximum_filter1d(density, 2*width+1, mode='nearest'),
+                                    width, mode='nearest')
+        elapsed = cumulative_trapezoid(density, grid, initial=0.)
+        phase = CubicSpline(elapsed / elapsed[-1], grid)
+
+        # Check the composite clock against the same velocity, acceleration and jerk caps.
+        first, second, third = derivatives(phase(grid))
+        rate, accel, jerk = (phase(grid, order)[:, None] for order in (1, 2, 3))
+        timed = (first*rate, second*rate**2 + first*accel,
+                 third*rate**3 + 3.*second*rate*accel + first*jerk)
+        duration = max(recipe['dump_seconds'], 1.23 * max(np.max(abs(d) / cap)**(1. / order)
+                       for order, (d, cap) in enumerate(zip(timed, caps), 1)))
         count = int(np.ceil(duration / .01))
         times = np.linspace(0., duration, count + 1)
-        progress_samples = clock(times / duration)
+        progress_samples = clock(phase(times / duration))
         positions = spline(progress_samples)
         positions[0], positions[-1] = knots[0], knots[-1]
         if np.any(positions < lower - 1e-12) or np.any(positions > upper + 1e-12):
