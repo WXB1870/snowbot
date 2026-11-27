@@ -100,7 +100,7 @@ def plan_flip(settings_path, config, profile, measured, names):
 
     check_pan_height(initial)
 
-    def solve(previous, target, posture):
+    def solve(previous, target, posture, limit_weight):
         values = previous.copy()
         seed = previous[indices]
         lo, hi = lower[indices], upper[indices]
@@ -119,7 +119,7 @@ def plan_flip(settings_path, config, profile, measured, names):
                 210 * ((tool @ center)[:3] - target_center),
                 .75 * (values[proximal] - proximal_posture), .55 * (moving - seed),
                 .16 * (moving - moving_posture),
-                np.maximum(0., limit_margin - np.minimum(moving - lo, hi - moving)),
+                limit_weight * np.maximum(0., limit_margin - np.minimum(moving - lo, hi - moving)),
             ))
 
         values[indices] = least_squares(residual, seed, bounds=(lo, hi),
@@ -206,28 +206,40 @@ def plan_flip(settings_path, config, profile, measured, names):
     start_height, dump_height = height(initial), height(dump)
     fractions = np.linspace(0., 1., 25)
     blend_start, pivot_start = .35, .69
-    knots = [start]
-    for fraction in fractions[1:]:
-        example = np.array([np.interp(fraction, example_progress, joint) for joint in examples.T])
-        reference[indices] = example
-        nominal = state(reference)[0]
-        offset_weight = max(0., 1. - fraction / .72)**2
-        target = nominal.copy()
-        target[:3, :3] = Rotation.from_rotvec(offset_weight * rotation_offset).as_matrix() @ nominal[:3, :3]
-        pan = (nominal @ center)[:3] + offset_weight * start_offset
-        u = np.clip((fraction - blend_start) / (pivot_start - blend_start), 0., 1.)
-        blend = u*u*(3. - 2.*u)
-        pan = (1. - blend) * pan + blend * dump_center
-        target[:3, 3] = pan - target[:3, :3] @ center[:3]
-        if fraction < pivot_start:
-            clearance = min(floor, (1. - fraction)*start_height + fraction*dump_height)
-            target[2, 3] += max(0., clearance - height(target))
-        posture = start.copy()
-        posture[indices] = example + (1. - fraction) * (start[indices] - examples[0])
-        knots.append(solve(knots[-1], target, posture))
+    def plan(offset_span, offset_power, limit_weight):
+        knots = [start]
+        for fraction in fractions[1:]:
+            example = np.array([np.interp(fraction, example_progress, joint) for joint in examples.T])
+            reference[indices] = example
+            nominal = state(reference)[0]
+            offset_weight = max(0., 1. - fraction / offset_span)**offset_power
+            target = nominal.copy()
+            target[:3, :3] = Rotation.from_rotvec(offset_weight * rotation_offset).as_matrix() @ nominal[:3, :3]
+            pan = (nominal @ center)[:3] + offset_weight * start_offset
+            u = np.clip((fraction - blend_start) / (pivot_start - blend_start), 0., 1.)
+            blend = u*u*(3. - 2.*u)
+            pan = (1. - blend) * pan + blend * dump_center
+            target[:3, 3] = pan - target[:3, :3] @ center[:3]
+            if fraction < pivot_start:
+                clearance = min(floor, (1. - fraction)*start_height + fraction*dump_height)
+                target[2, 3] += max(0., clearance - height(target))
+            posture = start.copy()
+            posture[indices] = example + (1. - fraction) * (start[indices] - examples[0])
+            knots.append(solve(knots[-1], target, posture, limit_weight))
 
-    arrived = state(knots[-1])[0]
-    if (np.linalg.norm((arrived @ center)[:3] - dump_center) > center_tolerance
-            or Rotation.from_matrix(dump[:3, :3].T @ arrived[:3, :3]).magnitude() > config['grasp_rotation_tolerance_rad']):
-        raise ValueError('FLIP_POSE_UNREACHABLE')
-    return sample(knots, np.searchsorted(fractions, pivot_start))
+        arrived = state(knots[-1])[0]
+        if (np.linalg.norm((arrived @ center)[:3] - dump_center) > center_tolerance
+                or Rotation.from_matrix(dump[:3, :3].T @ arrived[:3, :3]).magnitude() > config['grasp_rotation_tolerance_rad']):
+            raise ValueError('FLIP_POSE_UNREACHABLE')
+        return sample(knots, np.searchsorted(fractions, pivot_start))
+
+    try:
+        return plan(.72, 2, 1.)
+    except ValueError as error:
+        # Keep the tool path for spline overshoot and give IK more joint-limit margin.
+        if str(error) == 'FLIP_JOINT_LIMIT':
+            return plan(.72, 2, 2.)
+        # A quicker blend out of the starting pose can route the elbow around the torso.
+        if str(error).startswith('SELF_COLLISION:'):
+            return plan(.55, 3, 2.)
+        raise
