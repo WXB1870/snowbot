@@ -177,9 +177,10 @@ class GripperOnlyTests(unittest.TestCase):
         exec(compile(ast.Module(body=[runner], type_ignores=[]), str(source), 'exec'), ns)
         run_open = ns['run_gripper_open']
         self.run_open = lambda spin:run_open(self.node, spin, lambda:self.clock)
-        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef))
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'SnowbotGrippers')
         idle = next(n for n in cls.body if getattr(n, 'name', '') == 'arms_idle')
-        ns = dict(math=math, __package__='snowbot_hardware')
+        from snowbot_hardware.parameters import TARGET_FEEDBACK_MAX_AGE_S
+        ns = dict(math=math, __package__='snowbot_hardware', TARGET_FEEDBACK_MAX_AGE_S=TARGET_FEEDBACK_MAX_AGE_S)
         exec(compile(ast.Module(body=[idle], type_ignores=[]), str(source), 'exec'), ns)
         self.arms_idle = ns['arms_idle']
 
@@ -206,6 +207,80 @@ class GripperOnlyTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'MANUAL_ENDPOINT_STOPPED'):
             self.run_open(lambda:self.step(track=False))
         self.assertFalse(self.core.lease_id)
+
+    def start_both_with_cached_feedback(self):
+        from snowbot_hardware.session import SessionHealth
+        from snowbot_hardware.gripper import GROUPS
+        session = SessionHealth(lambda:self.clock, lambda:self.clock)
+        def sample():
+            ns = round(self.clock*1e9)-1000
+            msg = S(header=S(stamp=S(sec=ns//10**9,nanosec=ns%10**9)), boot_id=1,
+                    pdo_sample=self.health['sample'], pdo_age=0., wkc=67, expected_wkc=67,
+                    valid_mask=0, status=[])
+            session.observe(msg)
+        def health():
+            session.require_observation()
+            session.require_gripper_freshness()
+            return self.health
+        sample()
+        self.core.health = health
+        self.core.lease('acquire', 'test', tuple(GROUPS.values()))
+        for i,(op,side) in enumerate((('authorize_direct',''),('open','left'),('open','right'))):
+            self.core.command(op,side,self.core.lease_id,self.core.epoch,i,self.clock,.2)
+        return sample
+
+    def test_delayed_fingers_stop_on_new_sample_without_restarting_motion(self):
+        sample = self.start_both_with_cached_feedback()
+        self.clock += .061903
+        self.core.tick()
+        self.assertEqual([entry[2] for entry in self.sent], [False]*4)
+        self.clock += .025
+        self.core.tick()
+        self.assertFalse(self.core.fault)
+        self.assertFalse(self.core.lease_id)
+        self.assertEqual(len(self.sent),4)
+        self.assertTrue(all(c['code']=='WAITING_FOR_HOLD_FEEDBACK' for c in self.core.channels.values()))
+        self.clock += .005
+        self.health['sample'] += 1
+        self.q.update(arm_l_joint_8=.11,arm_r_joint_8=-.12)
+        sample()
+        self.observe()
+        self.core.tick()
+        self.assertEqual(self.sent[4:],[('left',.11,True),('right',-.12,True)])
+        self.assertTrue(all(c['state']=='STOPPING' for c in self.core.channels.values()))
+        for _ in range(15):
+            self.clock += .01
+            self.health['sample'] += 1
+            sample()
+            self.observe()
+            self.core.tick()
+        self.assertEqual(len(self.sent),6)
+        self.assertTrue(all(c['state']=='CANCELED' for c in self.core.channels.values()))
+        self.assertFalse(self.core.fault)
+
+    def test_missing_finger_feedback_escalates_without_publishing_a_hold(self):
+        self.start_both_with_cached_feedback()
+        self.clock += .085
+        self.core.tick()
+        self.clock += .016
+        self.core.tick()
+        self.assertIn('GRIPPER_STOP_UNCONFIRMED',self.core.fault)
+        self.assertEqual(len(self.sent),2)
+        self.assertTrue(all(c['state']=='FAULT' for c in self.core.channels.values()))
+
+    def test_unsettled_delayed_stop_keeps_original_deadline(self):
+        sample = self.start_both_with_cached_feedback()
+        self.clock += .084
+        self.core.tick()
+        until = self.core.channels['left']['steady_deadline']
+        while self.clock < until:
+            self.clock += .011
+            self.health['sample'] += 1
+            sample()
+            self.core.observe(self.q,dict.fromkeys(self.q,.2),dict(left=0.,right=0.),self.clock)
+            self.core.tick()
+        self.assertIn('HOLD_TIMEOUT',self.core.fault)
+        self.assertEqual(len(self.sent),4)
 
     def test_cancel_releases_lease_and_confirms_gripper_stop(self):
         first = [True]
@@ -237,7 +312,7 @@ class GripperOnlyTests(unittest.TestCase):
         velocities = dict.fromkeys(CONTROL_NAMES, 0.)
         obs = S(valid_mask=CONTROL_MASK)
         engine = S(stop_fault='', lease_id='', active=None, stopping=None)
-        devices = S(health=S(require_observation=lambda:obs),
+        devices = S(health=S(require_observation=lambda max_age:obs),
                     io=S(last_feedback=S(joint_velocities=velocities)))
         runtime = S(node=S(engine=engine, gripper_only=True, profile=self.profile), devices=devices)
         self.assertTrue(self.arms_idle(runtime))

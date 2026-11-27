@@ -3,6 +3,7 @@ import math
 import secrets
 import time
 from .parameters import load_parameters
+from .session import GripperFeedbackDelayed
 
 SIDES = ('left', 'right')
 GROUPS = {'left': 'left_tool_axis', 'right': 'right_tool_axis'}
@@ -206,7 +207,12 @@ class GripperController:
             self.recover()
             return
         self.check_lease(lease_id, epoch)
-        self.require_write()
+        try:
+            self.require_write()
+        except GripperFeedbackDelayed:
+            if operation != 'hold':
+                raise
+            # Validate the stop request below, then defer the hold until fresh feedback.
         if not self.cfg['calibrated'] and (operation not in ('authorize_direct','open','close','hold') or
                 operation in ('open','close') and not self.direct_authorized):
             raise RuntimeError('GRIPPER_UNCALIBRATED_DIRECT_ONLY')
@@ -270,7 +276,7 @@ class GripperController:
             raise RuntimeError('GRIPPER_LOADING_NOT_AUTHORIZED')
         channels=(self.channels[side],) if self.direct_authorized else self.channels.values()
         if any(c['state']=='STOPPING' and not
-                (self.direct_authorized and c['result']=='SUCCEEDED') for c in channels):
+                (self.direct_authorized and c['result']=='SUCCEEDED' and c['code']!='WAITING_FOR_HOLD_FEEDBACK') for c in channels):
             raise RuntimeError('GRIPPER_STOPPING')
         if grasp:
             self.require_left_closed()
@@ -342,13 +348,24 @@ class GripperController:
             return
         if c['state'] == 'STOPPING':
             return  # Repeated faults do not refresh the first stop deadline.
+        keep_target = c.get('manual_close') and (code in ('MANUAL_ENDPOINT_STOPPED', 'CLOSE_STOPPED')
+                       or c['state'] in ('SUCCEEDED', 'CANCELED'))
+        c.update(result=result, result_code=code, hold_target=c['target'] if keep_target else None,
+                 deadline=self.now()+self.cfg['stop_timeout'],
+                 steady_deadline=self.steady()+self.cfg['stop_timeout'], settled=None)
+        try:
+            self._send_hold(side)
+        except GripperFeedbackDelayed:
+            c.update(state='STOPPING', code='WAITING_FOR_HOLD_FEEDBACK')
+
+    def _send_hold(self, side):
+        c = self.channels[side]
         health = self.require_feedback()
-        position = c['target'] if c.get('manual_close') and (code in ('MANUAL_ENDPOINT_STOPPED', 'CLOSE_STOPPED') or c['state'] in ('SUCCEEDED', 'CANCELED')) else self.q[JOINTS[side]]
+        position = self.q[JOINTS[side]] if c['hold_target'] is None else c['hold_target']
         ack = self._send(side, position, True)
-        c.update(state='STOPPING', code=code, hold=position, ack=ack, sent_at=self.now(), sample=health['sample'],
-                 hold_tolerance=target_position_tolerance(self.cfg,direct=c.get('direct',False)),
-                 deadline=self.now()+self.cfg['stop_timeout'], steady_deadline=self.steady()+self.cfg['stop_timeout'],
-                 result=result, result_code=code, settled=None, feedback_sequence=self.feedback_stamp)
+        c.update(state='STOPPING', code=c['result_code'], hold=position, ack=ack, sent_at=self.now(),
+                 sample=health['sample'], feedback_sequence=self.feedback_stamp,
+                 hold_tolerance=target_position_tolerance(self.cfg,direct=c.get('direct',False)))
 
     def stop(self, code, *, revoke):
         self.authorized = False
@@ -398,6 +415,9 @@ class GripperController:
                                'MANUAL_ENDPOINT_STOPPED' if manual else
                                'CLOSE_STOPPED' if c.get('manual_close') else 'POSITION_TIMEOUT')
                     continue
+                if c['state']=='STOPPING' and c['code']=='WAITING_FOR_HOLD_FEEDBACK':
+                    self._send_hold(side)
+                    continue
                 # Native commands have no sequence ACK or hold ACK. Confirm only
                 # the requested position against advancing measured samples.
                 target = c['hold'] if c['state'] == 'STOPPING' else c['target']
@@ -425,6 +445,12 @@ class GripperController:
                             self._hold(side, 'SUCCEEDED', 'POSITION_REACHED')
                         else:
                             c.update(state=c['result'], code=c['result_code'])
+            except GripperFeedbackDelayed as exc:
+                c['settled'] = None
+                if c['state'] == 'MOVING':
+                    self.stop(str(exc), revoke=True)
+                elif now >= c['deadline'] or steady >= c['steady_deadline']:
+                    self.fail('HOLD_TIMEOUT', stop_trigger=c['result_code'])
             except RuntimeError as exc:
                 # The shutdown hold was already sent. A delayed sample cannot
                 # confirm it; wait within its original deadline for new evidence.

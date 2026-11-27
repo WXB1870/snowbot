@@ -4,7 +4,7 @@ import math
 import time
 
 from .protocol import GROUPS, SLOT_MASKS
-from .parameters import PDO_MAX_AGE_S, ROS_FEEDBACK_TIMEOUT_S, TARGET_FEEDBACK_MAX_AGE_S
+from .parameters import GRIPPER_FEEDBACK_MAX_AGE_S, PDO_MAX_AGE_S, ROS_FEEDBACK_TIMEOUT_S, TARGET_FEEDBACK_MAX_AGE_S
 
 ARMS = frozenset(('left_arm', 'right_arm'))
 CONTROL_GROUPS = ARMS | {'waist'}
@@ -107,6 +107,10 @@ class PdoDeliveryWindow:
         window, self.window = self.window, None
         window['end_reason'] = 'three_samples' if len(window['after']) == 3 else 'timeout'
         return window
+
+
+class GripperFeedbackDelayed(RuntimeError):
+    """Valid cached feedback between the finger command and transport deadlines."""
 
 
 class SessionHealth:
@@ -283,6 +287,12 @@ class SessionHealth:
                 self._report_stale('read_cached', obs, checked_ros)
             raise RuntimeError('SNOWBOT_PDO_STALE')
         return obs
+
+    def require_gripper_freshness(self):
+        """Additional command-age limit after validating the PDO observation."""
+        if (self.now()-self.measurement_stamp > GRIPPER_FEEDBACK_MAX_AGE_S or
+                self.steady()-self.progress > GRIPPER_FEEDBACK_MAX_AGE_S):
+            raise GripperFeedbackDelayed('GRIPPER_WAITING_FOR_FRESH_PDO')
 
     def target_feedback_ready(self):
         return (self.progress is not None and self.steady() <= self.progress + TARGET_FEEDBACK_MAX_AGE_S

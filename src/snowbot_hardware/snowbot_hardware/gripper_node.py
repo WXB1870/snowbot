@@ -8,7 +8,7 @@ from std_msgs.msg import String
 from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.qos import qos_profile_sensor_data
 from snowbot_hardware.gripper import GripperController, SIDES, GROUPS, JOINTS, MASKS, native_command
-from snowbot_hardware.parameters import GRIPPER_FEEDBACK_MAX_AGE_S, TARGET_FEEDBACK_MAX_AGE_S, load_mode_config, mode_config_digest
+from snowbot_hardware.parameters import TARGET_FEEDBACK_MAX_AGE_S, load_mode_config, mode_config_digest
 from bindu_contracts.teleoperation import VRFrame
 from bindu_interfaces.msg import GripperState, VRInput
 from bindu_interfaces.srv import GripperControl, Lease
@@ -119,7 +119,7 @@ class SnowbotGrippers:
 
     def health(self):
         sides = self.core.feedback_sides()
-        obs = self.devices.health.require_observation(GRIPPER_FEEDBACK_MAX_AGE_S)
+        obs = self.devices.health.require_observation()
         for side, slot in (('left', 7), ('right', 15)):
             if side not in sides:
                 continue
@@ -135,6 +135,7 @@ class SnowbotGrippers:
             if not any(info.node_namespace.rstrip('/')+'/'+info.node_name == self.devices.receivers['head']
                        and info.topic_type == 'std_msgs/msg/Float64MultiArray' for info in readers):
                 raise RuntimeError('GRIPPER_RECEIVER_UNAVAILABLE:'+side)
+        self.devices.health.require_gripper_freshness()
         result = dict(self.devices.health.messages['servo'])
         result['sample'] = obs.pdo_sample
         return result
@@ -152,7 +153,7 @@ class SnowbotGrippers:
             position = previous+max(-step, min(step, position-previous))
             if self.collision_guard is not None:
                 guard = self.collision_guard
-                obs = self.devices.health.require_observation(GRIPPER_FEEDBACK_MAX_AGE_S)
+                obs = self.devices.health.observation
                 if obs.valid_mask & guard.required_mask != guard.required_mask:
                     raise RuntimeError('GRIPPER_COLLISION_STATE_INCOMPLETE')
                 measured = self.devices.io.last_feedback.positions
@@ -162,7 +163,8 @@ class SnowbotGrippers:
                 if pending and self.core.channels[other]['state'] in ('MOVING', 'STOPPING'):
                     target = pending[0]
                 guard.check(side, position, measured, target, time.perf_counter()+self.node.profile.control_period)
-                self.devices.health.require_observation(GRIPPER_FEEDBACK_MAX_AGE_S)
+                self.devices.health.require_observation()
+                self.devices.health.require_gripper_freshness()
         values = native_command(position, cfg)
         self.publishers[side].publish(self.devices.array_type(data=values))
         self.sent_positions[side] = (position, now, sequence, hold, self.core.epoch)
