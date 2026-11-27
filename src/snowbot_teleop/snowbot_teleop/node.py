@@ -181,6 +181,8 @@ class PicoNode(RuntimeNode):
         validation_cfg=dict(self.tool_cfg,worker_timeout=self.runtime_parameters['pico']['validation_worker_timeout_s'])
         self.flip_paths=None
         self.flip_pool=None
+        self.flip_prewarm_requested=False
+        self.flip_prewarm_future=None
         self.flip_identity=None
         if (self.position_contract and not self.unheld_test and
                 self.tool_cfg.get('grasp_reference_source')=='measured_axial' and
@@ -774,16 +776,39 @@ class PicoNode(RuntimeNode):
             self.event('GROUND_RECOVERY_STEP_COMPLETE',json.dumps(status))
         finally:self.ground_recovery_plan=None
 
-    async def plan_compact_flip(self,intent,feedback):
+    def flip_planner(self):
         from concurrent.futures import ProcessPoolExecutor
-        from concurrent.futures.process import BrokenProcessPool
         from multiprocessing import get_context
+        from snowbot_teleop.compact_flip import geometry
+
+        if self.flip_pool is None:
+            self.flip_pool=ProcessPoolExecutor(max_workers=1,mp_context=get_context('spawn'),
+                initializer=geometry,initargs=(self.flip_settings,self.tool_cfg['urdf']))
+        return self.flip_pool
+
+    def poll_flip_prewarm(self, healthy):
+        if self.flip_prewarm_future is not None and self.flip_prewarm_future.done():
+            error=self.flip_prewarm_future.exception()
+            self.flip_prewarm_future=None
+            if error is not None:
+                self.get_logger().warning('Flip planner prewarm failed: '+str(error))
+            return
+        if self.flip_prewarm_requested or not (healthy and self.validator.ready and self.control.flip_enabled):
+            return
+        self.flip_prewarm_requested=True
+        if self.flip_pool is None:
+            try:
+                # Spawn the worker and run its initializer without supplying a robot pose.
+                self.flip_prewarm_future=self.flip_planner().submit(time.monotonic)
+            except (OSError, RuntimeError) as exc:
+                self.get_logger().warning('Flip planner prewarm could not start: '+str(exc))
+
+    async def plan_compact_flip(self,intent,feedback):
+        from concurrent.futures.process import BrokenProcessPool
         from snowbot_teleop.compact_flip import plan_flip
         from snowbot_teleop.replay import Replay
 
-        if self.flip_pool is None:
-            self.flip_pool=ProcessPoolExecutor(max_workers=1,mp_context=get_context('spawn'))
-        pool=self.flip_pool
+        pool=self.flip_planner()
         future=None
         try:
             future=pool.submit(plan_flip,self.flip_settings,self.tool_cfg,self.profile,feedback,self.names)
@@ -1596,6 +1621,7 @@ class PicoNode(RuntimeNode):
         except RuntimeError as exc:
             if self.control.pending and self.control.pending.operation in ('prepare','ground_recovery'):self.control.lock(str(exc),self.now())
         feedback=self.feedback()
+        self.poll_flip_prewarm(feedback.healthy)
         if self.state and not self.state.lease_active and feedback.healthy and feedback.stopped:
             self.handoff_complete=True
         self.control.update_feedback(feedback,self.now());self.control.tick(self.now())
