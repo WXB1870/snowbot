@@ -1,0 +1,232 @@
+<?xml version='1.0' encoding='utf-8'?>
+<robot name="d_handle_snow_shovel_curved">
+  <link name="shovel_tool">
+    <inertial>
+      <origin xyz="-0.06405643240515611 -0.0032170450028794206 0.3170849565673776" rpy="0 0 0" />
+      <mass value="1.7345126076102455" />
+      <inertia ixx="0.41275588656084145" ixy="-0.001492677261901138" ixz="0.14166652988875286" iyy="0.4500348601010756" iyz="0.004495826048999631" izz="0.06818058835615119" />
+    </inertial>
+    <visual name="shaft">
+      <origin xyz="-0.13231206385951536 0.0 0.4480573405198379" rpy="0 -0.2871408106 -0" />
+      <geometry>
+        <cylinder radius="0.018" length="1.0656299178452453" />
+      </geometry>
+      <material name="shaft_material">
+        <color rgba="0.53 0.32 0.15 1" />
+      </material>
+    </visual>
+    <collision name="shaft">
+      <origin xyz="-0.13231206385951536 0.0 0.4480573405198379" rpy="0 -0.2871408106 -0" />
+      <geometry>
+        <cylinder radius="0.018" length="1.0656299178452453" />
+      </geometry>
+    </collision>
+    <visual name="d_handle_crossbar">
+      <origin xyz="-0.3398535112 -0.025 1.150869059" rpy="-1.570796327 -1.570796327 0" />
+      <geometry>
+        <cylinder radius="0.018" length="0.22" />
+      </geometry>
+      <material name="d_handle_crossbar_material">
+        <color rgba="0.09 0.57 0.43 1" />
+      </material>
+    </visual>
+    <collision name="d_handle_crossbar">
+      <origin xyz="-0.3398535112 -0.025 1.150869059" rpy="-1.570796327 -1.570796327 0" />
+      <geometry>
+        <cylinder radius="0.018" length="0.22" />
+      </geometry>
+    </collision>
+    <visual name="d_handle_minus_0">
+      <origin xyz="-0.3363133704 -0.1374375 1.13888084" rpy="-2.949009376 0.2871408106 3.141592654" />
+      <geometry>
+        <cylinder radius="0.012" length="0.02547087798" />
+      </geometry>
+      <material name="d_handle_minus_0_material">
+        <color rgba="0.18 0.23 0.26 1" />
+      </material>
+    </visual>
+    <collision name="d_handle_minus_0">
+      <origin xyz="-0.3363133704 -0.1374375 1.13888084" rpy="-2.949009376 0.2871408106 3.141592654" />
+      <geometry>
+        <cylinder radius="0.012" length="0.02547087798" />
+      </geometry>
+    </collision>
+    <visual name="d_handle_minus_1">
+      <origin xyz="-0.3249849201 -0.1334375 1.100518538" rpy="2.911642381 0.2871408106 3.141592654" />
+      <geometry>
+        <cylinder radius="0.012" length="0.05648686241" />
+      </geometry>
+      <material name="d_handle_minus_1_material">
+        <color rgba="0.18 0.23 0.26 1" />
+      </material>
+    </visual>
+    <collision name="d_handle_minus_1">
+      <origin xyz="-0.3249849201 -0.1334375 1.100518538" rpy="2.911642381 0.2871408106 3.141592654" />
+      <geometry>
+        <cylinder radius="0.012" length="0.05648686241" />
+      </geometry>
+    </collision>
+    <visual name="d_handle_minus_2">
+      <origin xyz="-0.3072842163 -0.106625 1.040577441" rpy="2.894321909 -0.5455468006 1.570796327" />
+      <geometry>
+        <cylinder radius="0.012" length="0.08099729934" />
+      </geometry>
+      <material name="d_handle_minus_2_material">
+        <color rgba="0.18 0.23 0.26 1" />
+      </material>
+    </visual>
+    <collision name="d_handle_minus_2">
+      <origin xyz="-0.3072842163 -0.106625 1.040577441" rpy="2.894321909 -0.5455468006 1.570796327" />
+      <geometry>
+        <cylinder radius="0.012" length="0.08099729934" />
+      </geometry>
+    </collision>
+    <visual name="d_handle_minus_3">
+      <origin xyz="-0.2902915408 -0.043125 0.9830339879" rpy="2.99907159 -1.063377062 1.570796327" />
+      <geometry>
+        <cylinder radius="0.012" length="0.09969484691" />
+      </geometry>
+      <material name="d_handle_minus_3_material">
+        <color rgba="0.18 0.23 0.26 1" />
+      </material>
+    </visual>
+    <collision name="d_handle_minus_3">
+      <origin xyz="-0.2902915408 -0.043125 0.9830339879" rpy="2.99907159 -1.063377062 1.570796327" />
+      <geometry>
+        <cylinder radius="0.012" length="0.09969484691" />
+      </geometry>
+    </collision>
+    <visual name="d_handle_plus_0">
+      <origin xyz="-0.3363133704 0.0905625 1.13888084" rpy="2.879866463 -0.4344328233 1.570796327" />
+      <geometry>
+        <cylinder radius="0.012" length="0.02736358209" />
+      </geometry>
+      <material name="d_handle_plus_0_material">
+        <color rgba="0.18 0.23 0.26 1" />
+      </material>
+    </visual>
+    <collision name="d_handle_plus_0">
+      <origin xyz="-0.3363133704 0.0905625 1.13888084" rpy="2.879866463 -0.4344328233 1.570796327" />
+      <geometry>
+        <cylinder radius="0.012" length="0.02736358209" />
+      </geometry>
+    </collision>
+    <visual name="d_handle_plus_1">
+      <origin xyz="-0.3249849201 0.0965625 1.100518538" rpy="3.125684905 0.2871408106 3.141592654" />
+      <geometry>
+        <cylinder radius="0.012" length="0.05500695979" />
+      </geometry>
+      <material name="d_handle_plus_1_material">
+        <color rgba="0.18 0.23 0.26 1" />
+      </material>
+    </visual>
+    <collision name="d_handle_plus_1">
+      <origin xyz="-0.3249849201 0.0965625 1.100518538" rpy="3.125684905 0.2871408106 3.141592654" />
+      <geometry>
+        <cylinder radius="0.012" length="0.05500695979" />
+      </geometry>
+    </collision>
+    <visual name="d_handle_plus_2">
+      <origin xyz="-0.3072842163 0.085375 1.040577441" rpy="2.869473071 0.3333945742 1.570796327" />
+      <geometry>
+        <cylinder radius="0.012" length="0.07376016879" />
+      </geometry>
+      <material name="d_handle_plus_2_material">
+        <color rgba="0.18 0.23 0.26 1" />
+      </material>
+    </visual>
+    <collision name="d_handle_plus_2">
+      <origin xyz="-0.3072842163 0.085375 1.040577441" rpy="2.869473071 0.3333945742 1.570796327" />
+      <geometry>
+        <cylinder radius="0.012" length="0.07376016879" />
+      </geometry>
+    </collision>
+    <visual name="d_handle_plus_3">
+      <origin xyz="-0.2902915408 0.036875 0.9830339879" rpy="2.981989567 0.9942745417 1.570796327" />
+      <geometry>
+        <cylinder radius="0.012" length="0.08910141694" />
+      </geometry>
+      <material name="d_handle_plus_3_material">
+        <color rgba="0.18 0.23 0.26 1" />
+      </material>
+    </visual>
+    <collision name="d_handle_plus_3">
+      <origin xyz="-0.2902915408 0.036875 0.9830339879" rpy="2.981989567 0.9942745417 1.570796327" />
+      <geometry>
+        <cylinder radius="0.012" length="0.08910141694" />
+      </geometry>
+    </collision>
+    <visual name="pan_bottom">
+      <origin xyz="0.01858713166070336 0.0 -0.06294286818469585" rpy="0.0 0.6226064627670098 0.0" />
+      <geometry>
+        <mesh filename="g099-curved/pan_bottom.stl" />
+      </geometry>
+      <material name="pan_material">
+        <color rgba=".55 .33 .15 1" />
+      </material>
+    </visual>
+    <collision name="pan_bottom">
+      <origin xyz="0.01858713166070336 0.0 -0.06294286818469585" rpy="0.0 0.6226064627670098 0.0" />
+      <geometry>
+        <mesh filename="g099-curved/pan_bottom.stl" />
+      </geometry>
+    </collision>
+    <visual name="pan_side_minus">
+      <origin xyz="0.01858713166070336 0.0 -0.06294286818469585" rpy="0.0 0.6226064627670098 0.0" />
+      <geometry>
+        <mesh filename="g099-curved/pan_side_minus.stl" />
+      </geometry>
+      <material name="pan_material">
+        <color rgba=".55 .33 .15 1" />
+      </material>
+    </visual>
+    <collision name="pan_side_minus">
+      <origin xyz="0.01858713166070336 0.0 -0.06294286818469585" rpy="0.0 0.6226064627670098 0.0" />
+      <geometry>
+        <mesh filename="g099-curved/pan_side_minus.stl" />
+      </geometry>
+    </collision>
+    <visual name="pan_side_plus">
+      <origin xyz="0.01858713166070336 0.0 -0.06294286818469585" rpy="0.0 0.6226064627670098 0.0" />
+      <geometry>
+        <mesh filename="g099-curved/pan_side_plus.stl" />
+      </geometry>
+      <material name="pan_material">
+        <color rgba=".55 .33 .15 1" />
+      </material>
+    </visual>
+    <collision name="pan_side_plus">
+      <origin xyz="0.01858713166070336 0.0 -0.06294286818469585" rpy="0.0 0.6226064627670098 0.0" />
+      <geometry>
+        <mesh filename="g099-curved/pan_side_plus.stl" />
+      </geometry>
+    </collision>
+    <visual name="pan_back">
+      <origin xyz="0.01858713166070336 0.0 -0.06294286818469585" rpy="0.0 0.6226064627670098 0.0" />
+      <geometry>
+        <mesh filename="g099-curved/pan_back.stl" />
+      </geometry>
+      <material name="pan_material">
+        <color rgba=".55 .33 .15 1" />
+      </material>
+    </visual>
+    <collision name="pan_back">
+      <origin xyz="0.01858713166070336 0.0 -0.06294286818469585" rpy="0.0 0.6226064627670098 0.0" />
+      <geometry>
+        <mesh filename="g099-curved/pan_back.stl" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="left_grip_frame" />
+  <joint name="left_grip_reference" type="fixed">
+    <parent link="shovel_tool" />
+    <child link="left_grip_frame" />
+    <origin xyz="-0.3398535112 -0.025 1.150869059" rpy="1.570796327 -1.283655516 3.141592654" />
+  </joint>
+  <link name="right_grip_frame" />
+  <joint name="right_grip_reference" type="fixed">
+    <parent link="shovel_tool" />
+    <child link="right_grip_frame" />
+    <origin xyz="-0.2209047823 0 0.7480648883" rpy="-0.2871408106 -0 1.570796327" />
+  </joint>
+</robot>

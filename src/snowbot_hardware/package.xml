@@ -6,6 +6,7 @@
   <maintainer email="24S136111@stu.hit.edu.cn">xavier</maintainer>
   <license>MIT</license>
   <buildtool_depend>ament_python</buildtool_depend>
+  <exec_depend>bindu_kinematics</exec_depend>
   <exec_depend>bindu_runtime</exec_depend>
   <exec_depend>bindu_hardware</exec_depend>
   <exec_depend>bindu_execution</exec_depend>

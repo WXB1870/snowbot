@@ -200,13 +200,33 @@ def execute(args, plan):
                     accelerations=list(a), time_from_start=Duration(sec=at.sec, nanosec=at.nanosec)))
             record('trajectory', identity=self.replay_identity, joint_names=list(NAMES),
                    sample_period_s=timing['period_s'], stage='prepared_reference')
+            recipe = tool_config['demo']
+            check_held = not empty_handed and recipe.get('collision_pair_policy')
+            if check_held:
+                import numpy as np
+                from bindu_kinematics.tool_geometry import make_collision_checker
+                context = self.collision_context
+                recipe = dict(recipe, left_grip_in_tool_m=(np.linalg.inv(np.array(tool_config['left_to_tool']).reshape(4,4))
+                              @ np.r_[recipe['grip_offset_m'], 1.])[:3].tolist())
+                checker = make_collision_checker(robot.display_urdf, recipe, tool_present=True, validation_only=True)
+                samples = []
+                # The selected policy reconstructs the shovel from the two hand frames.
+                identity = np.eye(4)
             for k in range(math.ceil(plan.duration/timing['period_s'])+1):
                 t = min(k*timing['period_s'], plan.duration)
                 q,v,a = plan.state(t)
                 record('trajectory_sample', t=t, q=q, qd=v, qdd=a)
+                if check_held:
+                    samples.append(dict(t=t, q=context | dict(zip(NAMES, q)), tool=identity))
+            if check_held:
+                checker(samples)
             # Slow preparation cannot turn queued observations into current data.
             prepared_at = self.ros()
             wait(lambda: latest['state'][0].stamp.sec+latest['state'][0].stamp.nanosec*1e-9 >= prepared_at, 1.)
+            if check_held:
+                fresh, _ = self.state()
+                if any(abs(fresh[n]-value) > args.start_tolerance for n,value in context.items()):
+                    raise RuntimeError('REPLAY_COLLISION_CONTEXT_CHANGED')
             msg = MotionCommand(schema_version=2, runtime_mode='real', command_id=self.replay_identity,
                 task_id=task, observation_id=getattr(self, 'planning_context', ''),
                 profile_hash=robot.profile.digest,
@@ -283,6 +303,7 @@ def execute(args, plan):
         wait(lambda: 'state' in latest and leases.service_is_ready() and submit.service_is_ready() and control.service_is_ready(), 5.)
         timing = json.loads(call(leases, Lease.Request(operation='ready', resources=list(GROUPS))).code)
         q, v = port.state()
+        port.collision_context = {n: value for n, value in q.items() if n not in NAMES}
         port.planning_revision = latest['state'][0].revision
         if args.action == 'Prepare':
             initial = dict(q)

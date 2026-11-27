@@ -15,6 +15,49 @@ from bindu_interfaces.srv import GripperControl, Lease
 from bindu_runtime.common import seconds, stamp
 
 
+class GripperCollisionGuard:
+    """Check each bounded finger movement against the measured robot configuration."""
+    def __init__(self, robot):
+        import numpy as np
+        from bindu_contracts.teleoperation import load_tool_config
+        from bindu_kinematics.tool_geometry import make_collision_checker
+        from .protocol import SLOT_MASKS
+        tool = load_tool_config(robot.tool_config)
+        recipe = tool['demo']
+        if not recipe.get('collision_pair_policy'):
+            raise ValueError('GRIPPER_COLLISION_POLICY_REQUIRED')
+        grip = np.linalg.inv(np.asarray(tool['left_to_tool']).reshape(4, 4)) @ np.r_[recipe['grip_offset_m'], 1.]
+        self.interval = tool['collision_joint_step_rad']
+        self.required_mask = sum(SLOT_MASKS.values())
+        self.identity = np.eye(4)
+        self.checkers = {}
+        for side, link in (('left', 'arm_l_link_8'), ('right', 'arm_r_link_8')):
+            finger = dict(recipe, left_grip_in_tool_m=grip[:3], moving_collision_links=[link])
+            self.checkers[side] = make_collision_checker(robot.display_urdf, finger, tool_present=False,
+                                                         validation_only=True)
+
+    def check(self, side, position, measured, other_target, deadline):
+        joint = JOINTS[side]
+        other = JOINTS['left' if side == 'right' else 'right']
+        start = measured[joint]
+        if not all(math.isfinite(v) for v in (start, measured[other], position, other_target)):
+            raise RuntimeError('GRIPPER_COLLISION_STATE_NONFINITE')
+        steps = max(1, math.ceil(abs(position-start) / self.interval))
+        other_steps = math.ceil(abs(other_target-measured[other]) / self.interval)
+        # Independent actuators can reach their in-flight endpoints at different times.
+        for j in range(other_steps+1):
+            opposite = measured[other] + (other_target-measured[other])*j/max(1, other_steps)
+            samples = []
+            for i in range(steps+1):
+                q = dict(measured)
+                q[joint], q[other] = start + (position-start)*i/steps, opposite
+                samples.append(dict(q=q, tool=self.identity, t=i/steps))
+            try:
+                self.checkers[side](samples, deadline=deadline)
+            except (ValueError, TimeoutError) as exc:
+                raise RuntimeError(str(exc)) from exc
+
+
 class SnowbotGrippers:
     def __init__(self, devices):
         self.devices, self.node = devices, devices.node
@@ -37,6 +80,11 @@ class SnowbotGrippers:
                             for side, topic in self.topics.items()}
                            if enabled and (cfg.get('calibrated') or
                                cfg.get('allow_uncalibrated_direct', False)) else {})
+        self.collision_guard = None
+        if self.publishers and cfg.get('collision_robot_config'):
+            from bindu_contracts.resources import resource_file
+            from bindu_runtime.robot_setup import RobotSetup
+            self.collision_guard = GripperCollisionGuard(RobotSetup.load(resource_file(cfg['collision_robot_config'])))
         self.core = GripperController(node.profile, cfg, self.send, self.health, node.now, self.arms_idle,
                                       enabled=enabled, require_driver_ack=False,
                                       runtime_parameters=getattr(devices,'runtime_parameters',None))
@@ -102,6 +150,19 @@ class SnowbotGrippers:
         if not hold:
             step = cfg['max_speed']*min(max(now-when, 0.), self.node.profile.control_period)
             position = previous+max(-step, min(step, position-previous))
+            if self.collision_guard is not None:
+                guard = self.collision_guard
+                obs = self.devices.health.require_observation(GRIPPER_FEEDBACK_MAX_AGE_S)
+                if obs.valid_mask & guard.required_mask != guard.required_mask:
+                    raise RuntimeError('GRIPPER_COLLISION_STATE_INCOMPLETE')
+                measured = self.devices.io.last_feedback.positions
+                other = 'left' if side == 'right' else 'right'
+                target = measured[JOINTS[other]]
+                pending = self.sent_positions.get(other)
+                if pending and self.core.channels[other]['state'] in ('MOVING', 'STOPPING'):
+                    target = pending[0]
+                guard.check(side, position, measured, target, time.perf_counter()+self.node.profile.control_period)
+                self.devices.health.require_observation(GRIPPER_FEEDBACK_MAX_AGE_S)
         values = native_command(position, cfg)
         self.publishers[side].publish(self.devices.array_type(data=values))
         self.sent_positions[side] = (position, now, sequence, hold, self.core.epoch)

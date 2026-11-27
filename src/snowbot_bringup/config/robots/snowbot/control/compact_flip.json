@@ -1,4 +1,5 @@
 {
+  "collision_pair_policy": "package://snowbot_description/config/held_shovel_collisions.json",
   "grip_offset_m": [
     0.119,
     0.0085,

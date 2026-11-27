@@ -19,6 +19,7 @@
   "velocity_tolerance": 0.01,
   "modes": {
     "real": {
+      "collision_robot_config": "package://snowbot_bringup/config/robots/snowbot/model/robot_snowbot_real.json",
       "allow_uncalibrated_direct": true,
       "calibrated": false,
       "direct_position_tolerance": 0.03,

@@ -169,6 +169,7 @@
   "max_linear_speed": 1.2,
   "max_angular_speed": 2.4,
   "demo": {
+    "collision_pair_policy": "package://snowbot_description/config/held_shovel_collisions.json",
     "description": "No virtual tool geometry; the obsolete rod proxy is removed. Robot self-collision checks remain active.",
     "display_urdf": "snowbot_display.urdf",
     "grip_offset_m": [

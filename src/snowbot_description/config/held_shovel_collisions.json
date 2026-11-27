@@ -1,0 +1,191 @@
+{
+  "groups": {
+    "left": [
+      "arm_l_link_1",
+      "arm_l_link_2",
+      "arm_l_link_3",
+      "arm_l_link_4",
+      "arm_l_link_5",
+      "arm_l_link_6",
+      "arm_l_link_7",
+      "arm_l_link_8"
+    ],
+    "right": [
+      "arm_r_link_1",
+      "arm_r_link_2",
+      "arm_r_link_3",
+      "arm_r_link_4",
+      "arm_r_link_5",
+      "arm_r_link_6",
+      "arm_r_link_7",
+      "arm_r_link_8"
+    ],
+    "torso": [
+      "body_base_link",
+      "body_link_1",
+      "body_link_2"
+    ],
+    "head": [
+      "head_link_2"
+    ],
+    "chassis": [
+      "deck",
+      "rear_housing"
+    ]
+  },
+  "check_groups": [
+    [
+      "left",
+      "left"
+    ],
+    [
+      "right",
+      "right"
+    ],
+    [
+      "left",
+      "right"
+    ],
+    [
+      "left",
+      "torso"
+    ],
+    [
+      "left",
+      "head"
+    ],
+    [
+      "left",
+      "chassis"
+    ],
+    [
+      "right",
+      "torso"
+    ],
+    [
+      "right",
+      "head"
+    ],
+    [
+      "right",
+      "chassis"
+    ]
+  ],
+  "mounting_pairs": [
+    [
+      "arm_l_link_1",
+      "arm_l_link_2"
+    ],
+    [
+      "arm_l_link_2",
+      "arm_l_link_3"
+    ],
+    [
+      "arm_l_link_3",
+      "arm_l_link_4"
+    ],
+    [
+      "arm_l_link_4",
+      "arm_l_link_5"
+    ],
+    [
+      "arm_l_link_5",
+      "arm_l_link_6"
+    ],
+    [
+      "arm_l_link_6",
+      "arm_l_link_7"
+    ],
+    [
+      "arm_l_link_7",
+      "arm_l_link_8"
+    ],
+    [
+      "arm_r_link_1",
+      "arm_r_link_2"
+    ],
+    [
+      "arm_r_link_2",
+      "arm_r_link_3"
+    ],
+    [
+      "arm_r_link_3",
+      "arm_r_link_4"
+    ],
+    [
+      "arm_r_link_4",
+      "arm_r_link_5"
+    ],
+    [
+      "arm_r_link_5",
+      "arm_r_link_6"
+    ],
+    [
+      "arm_r_link_6",
+      "arm_r_link_7"
+    ],
+    [
+      "arm_r_link_7",
+      "arm_r_link_8"
+    ],
+    [
+      "arm_l_link_1",
+      "body_link_2"
+    ],
+    [
+      "arm_r_link_1",
+      "body_link_2"
+    ]
+  ],
+  "collision_meshes": {
+    "deck": {
+      "parent": "car_base_link",
+      "mesh": "package://snowbot_description/meshes/collision/held_shovel/deck.stl"
+    },
+    "rear_housing": {
+      "parent": "car_base_link",
+      "mesh": "package://snowbot_description/meshes/collision/held_shovel/rear_housing.stl"
+    }
+  },
+  "replace_mesh": {
+    "head_link_2": "package://snowbot_description/meshes/collision/held_shovel/head_ellipsoid.stl"
+  },
+  "tool": {
+    "urdf": "package://snowbot_description/meshes/collision/held_shovel/shovel.urdf",
+    "against": [
+      "deck"
+    ],
+    "left_frame": "arm_l_ft_sensor",
+    "right_frame": "arm_r_ft_sensor",
+    "left_grip": [
+      0.119,
+      0.0085,
+      0
+    ],
+    "left_axis": [
+      0,
+      0,
+      1
+    ],
+    "right_axis": [
+      0,
+      0,
+      1
+    ],
+    "shaft": [
+      -0.28321125930399027,
+      0,
+      0.9590575491613879
+    ],
+    "handle": [
+      0,
+      1,
+      0
+    ],
+    "grip_in_tool": [
+      -0.3398535111647883,
+      -0.015,
+      1.1508690589936654
+    ]
+  }
+}
