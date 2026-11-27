@@ -24,7 +24,6 @@
     0.0,
     0.0175
   ],
-  "preparation_tilt_deg": 8.0,
   "reference_joint_names": ["body_joint_1", "body_joint_2", "arm_l_joint_1", "arm_l_joint_2", "arm_l_joint_3", "arm_l_joint_4", "arm_l_joint_5", "arm_l_joint_6", "arm_l_joint_7", "arm_r_joint_1", "arm_r_joint_2", "arm_r_joint_3", "arm_r_joint_4", "arm_r_joint_5", "arm_r_joint_6", "arm_r_joint_7"],
   "dump_seconds": 4.23,
   "dump_reference_rad": [
