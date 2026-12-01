@@ -64,6 +64,36 @@ def frame(sample=1, stamp=10., **changes):
 
 
 class SessionSensorBudgetTests(unittest.TestCase):
+    def test_small_clock_lead_preserves_pdo_and_layer_freshness(self):
+        from snowbot_hardware.session import CONTROL_GROUPS, SessionHealth
+        now = 1796107695.5301044
+        clock = [now]
+        health = SessionHealth(lambda: clock[0], steady=lambda: 1.)
+        def header(offset):
+            return S(stamp=S(sec=int(now), nanosec=round((now-int(now)+offset)*1e9)))
+
+        for layer in ('servo', 'middle', 'upper'):
+            health.state(layer, S(header=header(.0014), layer=layer,
+                startup_complete=True, feedback_ready=True, instance_id=1, wire_version=5,
+                reference_mode=2, control_source='topic' if layer == 'upper' else 'position',
+                stop_policy='disable_no_load' if layer == 'servo' else 'servo_owned', reason=''))
+        msg = S(header=header(.000580), pdo_age=.001, boot_id=1, pdo_sample=1,
+                wkc=67, expected_wkc=67, valid_mask=MASK, position=[0.]*20, speed=[0.]*20,
+                current=[0.]*20, status=[0x27]*20, session_reason=0)
+        _, _, stamp = health.observe(msg)
+        self.assertAlmostEqual(stamp, now-msg.pdo_age)
+        health.require(CONTROL_GROUPS)
+        clock[0] += .0992
+        with self.assertRaisesRegex(RuntimeError, 'SNOWBOT_PDO_STALE'):
+            health.require_observation()
+        clock[0] = now
+        msg.header = header(.0021)
+        with self.assertRaisesRegex(ValueError, 'SNOWBOT_PDO_STALE'):
+            health.observe(msg)
+        msg.header, msg.pdo_age = header(.000580), .0201
+        with self.assertRaisesRegex(ValueError, 'SNOWBOT_PDO_STALE'):
+            health.observe(msg)
+
     def test_frozen_pdo_reports_first_evidence_and_short_periodic_warnings(self):
         from snowbot_hardware.position_session import PositionSessionDevices
         devices = PositionSessionDevices.__new__(PositionSessionDevices)
@@ -262,6 +292,16 @@ class PdoTests(unittest.TestCase):
         self.assertIn('PDO_OBSERVER_STALE',result['reasons'])
         self.assertIn('PDO_NOT_ADVANCING',result['reasons'])
         self.assertFalse(result['pdo_valid'])
+
+    def test_small_clock_lead_in_pdo_diagnostics(self):
+        monitor = PdoMonitor()
+        good = monitor.receive(frame(stamp=10.000580),10.,1.)
+        self.assertTrue(good['pdo_valid'])
+        self.assertAlmostEqual(good['measurement_age_s'], .001)
+        self.assertIn('PDO_MEASUREMENT_STALE',monitor.poll(10.0992,1.0992)['reasons'])
+        bad = monitor.receive(frame(2,10.1021),10.1,1.1)
+        self.assertIn('PDO_MEASUREMENT_STALE',bad['reasons'])
+        self.assertFalse(monitor.poll(10.103,1.103)['pdo_valid'])
 
     def test_regression_restart_and_unverified_publisher_are_visible(self):
         monitor = PdoMonitor()

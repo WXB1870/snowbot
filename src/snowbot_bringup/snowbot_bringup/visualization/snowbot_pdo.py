@@ -3,7 +3,7 @@ from collections import Counter, deque
 from collections.abc import Mapping
 import copy
 import math
-from snowbot_hardware.parameters import PDO_MAX_AGE_S, ROS_FEEDBACK_TIMEOUT_S
+from snowbot_hardware.parameters import FEEDBACK_CLOCK_SKEW_S, PDO_MAX_AGE_S, ROS_FEEDBACK_TIMEOUT_S
 
 
 AXES = tuple([*(f'L{i}' for i in range(1, 9)), *(f'R{i}' for i in range(1, 9)),
@@ -144,7 +144,10 @@ class PdoMonitor:
                 reasons.append('PDO_AXIS_UNAVAILABLE')
             if decoded['fault_mask']:
                 reasons.append('DRIVE_FAULT')
-            self.measurement_time = (value['stamp'], value['pdo_age'])
+            source_stamp = value['stamp']
+            if source_stamp-ros_now > FEEDBACK_CLOCK_SKEW_S:
+                reasons.append('PDO_MEASUREMENT_STALE')
+            self.measurement_time = (min(source_stamp, ros_now), value['pdo_age'])
         except (KeyError, TypeError, ValueError) as exc:
             reasons.append(str(exc))
             self.measurement_time = None

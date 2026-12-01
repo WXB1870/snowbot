@@ -12,6 +12,8 @@ ROS_FEEDBACK_TIMEOUT_S = .100
 TARGET_FEEDBACK_MAX_AGE_S = .040
 GRIPPER_FEEDBACK_MAX_AGE_S = .080
 PDO_MAX_AGE_S = .020
+# Orin publishes feedback on a separate clock. Bound the permitted lead at receipt.
+FEEDBACK_CLOCK_SKEW_S = .002
 
 
 _FIELDS = {'teleop': ('input_max_age_s', 'feedback_max_age_s', 'command_ttl_s'),

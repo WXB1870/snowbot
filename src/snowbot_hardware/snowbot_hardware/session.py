@@ -4,7 +4,8 @@ import math
 import time
 
 from .protocol import GROUPS, SLOT_MASKS
-from .parameters import GRIPPER_FEEDBACK_MAX_AGE_S, PDO_MAX_AGE_S, ROS_FEEDBACK_TIMEOUT_S, TARGET_FEEDBACK_MAX_AGE_S
+from .parameters import (FEEDBACK_CLOCK_SKEW_S, GRIPPER_FEEDBACK_MAX_AGE_S, PDO_MAX_AGE_S,
+                         ROS_FEEDBACK_TIMEOUT_S, TARGET_FEEDBACK_MAX_AGE_S)
 
 ARMS = frozenset(('left_arm', 'right_arm'))
 CONTROL_GROUPS = ARMS | {'waist'}
@@ -55,10 +56,11 @@ def decode_observation(msg, now):
     if msg.header.stamp.sec < 0 or not 0 <= msg.header.stamp.nanosec < 1_000_000_000:
         raise ValueError('SNOWBOT_OBSERVATION_STAMP')
     stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+    publication_age = now - stamp
     if (not msg.boot_id or not msg.pdo_sample or
-            not 0 <= now-stamp <= ROS_FEEDBACK_TIMEOUT_S or
+            not -FEEDBACK_CLOCK_SKEW_S <= publication_age <= ROS_FEEDBACK_TIMEOUT_S or
             not 0 <= msg.pdo_age <= PDO_MAX_AGE_S or
-            now-stamp+msg.pdo_age > ROS_FEEDBACK_TIMEOUT_S):
+            max(0., publication_age)+msg.pdo_age > ROS_FEEDBACK_TIMEOUT_S):
         raise ValueError('SNOWBOT_PDO_STALE')
     if msg.expected_wkc <= 0 or msg.wkc != msg.expected_wkc:
         raise ValueError('SNOWBOT_PDO_WKC')
@@ -68,7 +70,8 @@ def decode_observation(msg, now):
             if not all(math.isfinite(x) for x in (msg.position[i], msg.speed[i], msg.current[i])):
                 raise ValueError('SNOWBOT_OBSERVATION_NONFINITE')
             q[name], v[name] = msg.position[i], msg.speed[i]
-    return q, v, stamp-msg.pdo_age
+    # A small lead must not make the PDO measurement newer than its local receipt.
+    return q, v, min(stamp, now)-msg.pdo_age
 
 
 class PdoDeliveryWindow:
@@ -199,7 +202,8 @@ class SessionHealth:
         now = self.now()
         invalid = (msg.layer != layer or msg.header.stamp.sec < 0 or
                 not 0 <= msg.header.stamp.nanosec < 1_000_000_000 or
-                not math.isfinite(stamp) or stamp <= 0 or not math.isfinite(now) or now < stamp)
+                not math.isfinite(stamp) or stamp <= 0 or not math.isfinite(now) or
+                now-stamp < -FEEDBACK_CLOCK_SKEW_S)
         previous = self.states.get(layer)
         if not invalid and previous is not None and stamp <= previous[0]:
             return False
@@ -280,7 +284,7 @@ class SessionHealth:
             raise RuntimeError('SNOWBOT_PDO_NOT_ADVANCING')
         obs = self.observation
         checked_ros = self.now()
-        if not (obs.header.stamp.sec+obs.header.stamp.nanosec*1e-9 <= checked_ros <=
+        if not (self.measurement_stamp+obs.pdo_age <= checked_ros <=
                 self.measurement_stamp+max_age):
             if not self.stale_read_reported:
                 self.stale_read_reported = True
@@ -310,7 +314,7 @@ class SessionHealth:
             source_age = checked_at-stamp if state is not None else None
             received = self.received.get(layer)
             receipt_age = self.steady()-received if received is not None else None
-            if (state is None or not 0 <= source_age <= .2 or
+            if (state is None or not -FEEDBACK_CLOCK_SKEW_S <= source_age <= .2 or
                     not 0 <= receipt_age <= .2 or not state.startup_complete or
                     not state.feedback_ready or not state.instance_id):
                 self.last_layer_failure = dict(
