@@ -223,6 +223,12 @@ class PicoControl:
             self.supported=False
             self.emit('stop')
 
+    def pause_near_collision(self, reason, now):
+        self.phase, self.reason, self.changed_at = 'tool_standby', reason, now
+        self.squeeze_released = [False, False]
+        self.a_since = None
+        self.emit('stop')
+
     def update_feedback(self, feedback, now):
         self.feedback=feedback
         if self.guided_loading and self.phase == 'loading' and feedback.healthy and 0 <= now-feedback.stamp <= self.feedback_max_age:

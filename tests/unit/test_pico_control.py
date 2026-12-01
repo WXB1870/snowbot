@@ -580,17 +580,22 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import Mock
         lease_refusal='BIMANUAL_LEASE_NOT_ACQUIRED:'+json.dumps(dict(
             reason='FEEDBACK_NOT_STATIONARY',instance_id='executor',profile_hash='p',epoch=3))
+        near_hold='SELF_COLLISION_NEAR_HOLD: l2 / l6'
         for code in ('SNOWBOT_HELD_REFERENCE_NOT_STATIONARY',lease_refusal,'SNOWBOT_PDO_STALE',
-                     'BIMANUAL_LEASE_NOT_ACQUIRED:bad-json'):
+                     'BIMANUAL_LEASE_NOT_ACQUIRED:bad-json',near_hold,near_hold+':STOP_UNCONFIRMED'):
             node=self.production('tick');node.projection_timings=[];node.last_tick_at=None;node.waiters=set();node.validator=S(poll=lambda:None)
             node.state=node.position_ops=node.base=node.head=None;node.last_context_at=node.last_status=1.
+            node.compute_command=None;node.poll_flip_prewarm=Mock()
             node.now=lambda:1.;node.feedback=lambda:PicoFeedback(1.,True)
             node.control=S(phase='engaging',teleop_mode='bimanual_tool',context_at=1.,pending=S(operation='follow'),
+                fault_active=False,pause_near_collision=Mock(),
                 lock=Mock(),update_feedback=Mock(),tick=Mock(),drain=lambda:[])
-            node.tool_result=S(done=lambda:True,result=lambda:S(result=S(code=code,accepted_commands=0)))
+            accepted=10 if code.startswith(near_hold) else 0
+            node.tool_result=S(done=lambda:True,result=lambda:S(result=S(code=code,accepted_commands=accepted)))
             node.pending_intent=node.record_future=node.running=None
             node.tick()
-            self.assertEqual(node.control.lock.called,not temporary_capture_refusal(code,0))
+            self.assertEqual(node.control.pause_near_collision.called,code==near_hold)
+            self.assertEqual(node.control.lock.called,code!=near_hold and not temporary_capture_refusal(code,accepted))
 
     def test_continuous_axial_ignores_x_without_changing_gripper_opening(self):
         r=Rig(load='held',guided=True,dual=True,direct=True)
@@ -600,6 +605,25 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r.core.phase,'following')
         self.assertFalse(r.core.virtual)
         self.assertEqual(r.core.snapshot()['grasp_requested'],'right_axial')
+
+    def test_near_collision_holds_until_a_new_grip_and_keeps_stop_failure_locked(self):
+        for stop_ok in (True,False):
+            with self.subTest(stop_ok=stop_ok):
+                r=Rig(load='held',guided=True,dual=True,direct=True)
+                r.core.teleop_mode='bimanual_tool'
+                r.core.phase='following'
+                r.grips=[1.,1.];r.step()
+                reason='SELF_COLLISION_NEAR_HOLD: l2 / l6'
+                r.core.pause_near_collision(reason,r.now)
+                self.assertEqual([i.operation for i in r.core.drain()],['stop'])
+                self.assertFalse(r.core.fault_active)
+                r.complete(stop_ok,'PICO_STOP_UNCONFIRMED' if not stop_ok else '')
+                self.assertEqual(r.core.phase,'tool_standby' if stop_ok else 'locked')
+                self.assertEqual(r.step(),[])
+                if stop_ok:
+                    r.grips=[0.,0.];r.step()
+                    r.grips=[1.,1.];r.step()
+                    self.assertEqual(r.core.pending.operation,'follow')
         self.assertEqual(r.modes,('closed','closed'))
 
     def test_independent_grippers_and_mode_switch_ignore_load_metadata(self):

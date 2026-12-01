@@ -1637,7 +1637,11 @@ class PicoNode(RuntimeNode):
             if not canceling_capture:
                 prefix=('PICO_ARMS_SESSION_ENDED:' if self.control.teleop_mode=='independent_arms'
                         else 'PICO_TOOL_SESSION_ENDED:')
-                self.control.lock(prefix+ended.code,self.now())
+                if (ended.code.startswith('SELF_COLLISION_NEAR_HOLD:') and
+                        'STOP_UNCONFIRMED' not in ended.code and not self.control.fault_active):
+                    self.control.pause_near_collision(ended.code,self.now())
+                else:
+                    self.control.lock(prefix+ended.code,self.now())
         for intent in self.control.drain():
             if intent.operation=='record':
                 if not self.recording_enabled:

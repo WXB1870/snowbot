@@ -154,6 +154,19 @@ class PicoHUDTests(unittest.TestCase):
         self.assertEqual(hud_spec(stale)['status'],'停止未确认')
         self.assertEqual(hud_spec(display_snapshot(view,1.))['status'],'状态未知')
 
+    def test_near_collision_and_confirmed_contact_show_distinct_guidance(self):
+        from bindu_teleoperation.vr.hud import hud_spec
+        limited=hud_spec(self.view(motion_limit={'scale':0.,'first_rejection':'SELF_COLLISION_NEAR: l2 / l6'}))
+        self.assertEqual(limited['status'],'跟随受限')
+        self.assertIn('反方向',limited['detail'])
+        view={**self.view('tool_standby'), 'reason':'SELF_COLLISION_NEAR_HOLD: l2 / l6', 'stop_confirmed':False}
+        self.assertIn('等待停稳',hud_spec(view)['title'])
+        view.update(stop_confirmed=True)
+        self.assertIn('已暂停',hud_spec(view)['title'])
+        view.update(mode='locked',reason='PICO_TOOL_SESSION_ENDED:SELF_COLLISION: l2 / l6 t=0.0',
+                    collision_return_candidate=True)
+        self.assertIn('右 A',hud_spec(view)['action'])
+
     def test_pico_render_has_one_small_image_hud_and_no_diagnostic_axes(self):
         from bindu_teleoperation.vr.display import render
         scene=render(self.view()).serialize()
