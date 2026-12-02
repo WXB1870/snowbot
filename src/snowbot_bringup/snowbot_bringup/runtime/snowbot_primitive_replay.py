@@ -1,7 +1,7 @@
 """Operator-run replay of certified Snowbot atomic joint targets.
 
 Preview is offline. --execute uses an already running session_v3 executor;
-Prepare is an empty-hand entry to the side-scoop ready pose. No driver
+Prepare is an empty-hand entry to the library's loading pose. No driver
 startup, motor enabling, encoder homing, or base commands are performed.
 Prepare opens/closes the grippers only after separate operator Enter confirmations.
 """
@@ -435,10 +435,10 @@ def interactive_replay(args, parser):
         'dumped': {'': ('Home', 'ready')},
     }
     prompts = {
-        'ready': '输入 1 前推或 2 侧前铲，按 Enter 执行；q 退出',
-        'pushed': '前推完成，直接按 Enter 拉回；q 退出',
-        'scooped': '侧前铲完成，输入 3 后按 Enter 翻倒，或直接按 Enter 回到侧前铲初始位；q 退出',
-        'dumped': '翻倒完成，直接按 Enter 连续退回侧前铲初始位；q 退出',
+        'ready': '输入 1 前推或 2 侧前铲，按 Enter 执行',
+        'pushed': '前推完成，直接按 Enter 拉回',
+        'scooped': '侧前铲完成，输入 3 后按 Enter 翻倒，或直接按 Enter 回到侧前铲初始位',
+        'dumped': '翻倒完成，直接按 Enter 连续退回侧前铲初始位',
     }
     short_library = args.library.parent.parent/'primitive-library-1450/manifest.json'
     short = json.loads(short_library.read_text()) if short_library.is_file() else None
@@ -449,26 +449,31 @@ def interactive_replay(args, parser):
                         and manifest['nodes'][node] == short['nodes'][short['preparation']['goal_node']])
     commands['short_ready'] = {'4': ('Push', 'short_pushed')}
     commands['short_pushed'] = {'': ('PushReverse', 'short_ready')}
-    prompts['short_ready'] = '145 cm 铲：输入 4 前推，q 退出'
-    prompts['short_pushed'] = '145 cm 前推完成，按 Enter 用短铲轨迹拉回；q 退出'
+    prompts['short_ready'] = '145 cm 铲：输入 4 前推'
+    prompts['short_pushed'] = '145 cm 前推完成，按 Enter 用短铲轨迹拉回'
     if short_mode:
         if args.tool_id != manifest['tool_id']:
             raise ValueError('REPLAY_TOOL_ID_MISMATCH')
         state = 'short_ready'
     elif can_select_short:
         commands['ready']['4'] = ('Push', 'short_pushed')
-        prompts['ready'] = '按已装铲具选择：149.5 cm 输入 1 前推或 2 侧前铲；145 cm 输入 4 前推；q 退出'
+        prompts['ready'] = '按已装铲具选择：149.5 cm 输入 1 前推或 2 侧前铲，145 cm 输入 4 前推'
     while True:
+        options = commands[state]
+        prompt = prompts[state]
+        if state in ('ready', 'pushed', 'short_ready', 'short_pushed') and node != manifest['preparation']['goal_node']:
+            options = options | {'5': ('ReturnToPrepare', 'short_ready' if short_mode else 'ready')}
+            prompt += '，或输入 5 持铲回到 Prepare'
         try:
-            choice = input('\n等待输入（'+prompts[state]+'）：').strip()
+            choice = input('\n等待输入（'+prompt+'，q 退出）：').strip()
         except (EOFError, KeyboardInterrupt):
             return
         if choice.lower() == 'q':
             return
-        if choice not in commands[state]:
+        if choice not in options:
             print('当前状态不能执行该输入。')
             continue
-        action, following = commands[state][choice]
+        action, following = options[choice]
         selected = argparse.Namespace(**vars(args))
         if choice == '4' and not short_mode:
             short_mode = True
@@ -481,21 +486,26 @@ def interactive_replay(args, parser):
         elif '4' in commands['ready']:
             # Returning to a long-tool start does not remount a different shovel.
             del commands['ready']['4']
-            prompts['ready'] = '149.5 cm 铲：输入 1 前推或 2 侧前铲；q 退出'
+            prompts['ready'] = '149.5 cm 铲：输入 1 前推或 2 侧前铲'
         selected.action, selected.from_node = action, node
         selected.transition_hold_s = 0.
         selected.output = args.output_dir/(time.strftime('%Y%m%d-%H%M%S')+'-'+
                                           selected.action+'-'+uuid.uuid4().hex[:8]+'.jsonl')
         replay_action(selected, parser)
         state = following
-        node = manifest['home_node'] if action == 'Home' else items[action]['end_node']
+        if action == 'ReturnToPrepare':
+            node = manifest['preparation']['goal_node']
+        elif action == 'Home':
+            node = manifest['home_node']
+        else:
+            node = items[action]['end_node']
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--library', type=Path, required=True)
     selection = parser.add_mutually_exclusive_group(required=True)
-    selection.add_argument('--action', choices=('Push', 'SideScoop', 'Flip', 'Home', 'Prepare'))
+    selection.add_argument('--action', choices=('Push', 'SideScoop', 'Flip', 'Home', 'Prepare', 'ReturnToPrepare'))
     selection.add_argument('--interactive', action='store_true', help='Staged replay menu; 4 selects the 145 cm push when available')
     parser.add_argument('--from-node', help='Offline route preview from a certified node; default home node')
     parser.add_argument('--speed', type=float, default=1., help='0 < speed <= 1; scales certified timing')

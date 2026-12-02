@@ -94,6 +94,19 @@ class Replay:
         arms = self._at(elapsed-self.waist_lead_s)
         return waist[:2]+arms[2:]
 
+    def reversed_transfer(self):
+        """Reverse the stored joint curves before applying the configured waist lead."""
+        end = self.times[-1]
+        ends = [curve[0] for curve in self.curves[1:]] + [end]
+        curves = []
+        for (_, span, source, offset, axes), finish in reversed(list(zip(self.curves, ends))):
+            curves.append((end-finish, span, source, source-offset-span,
+                           tuple(axis[::-1] for axis in axes)))
+        return replace(self, times=tuple(end-t for t in reversed(self.times)),
+                       points=self.points[::-1], curves=tuple(curves),
+                       velocities=tuple(tuple(-v for v in row) for row in reversed(self.velocities)),
+                       accelerations=self.accelerations[::-1])
+
     def validate_profile(self, profile):
         if tuple(n for g in GROUPS for n in profile.groups.get(g, ())) != self.names:
             raise ValueError('REPLAY_GROUP_LAYOUT')
@@ -215,7 +228,7 @@ class ReplaySequence:
 
 
 @lru_cache(maxsize=16)
-def replay_graph(path, speed, waist_lead_s, hold_s):
+def replay_graph(path, speed, waist_lead_s, hold_s, return_to_prepare=False):
     manifest = load_library(Path(path).resolve())
     if manifest.get('transition_validation_passed') is not True:
         raise ValueError('REPLAY_TRANSITIONS_UNVALIDATED')
@@ -225,6 +238,19 @@ def replay_graph(path, speed, waist_lead_s, hold_s):
         segment = load_replay(path, key, speed, waist_lead_s)
         plans[key] = segment
         edges.setdefault(a, []).append((b, key, segment.duration+hold_s))
+    if return_to_prepare:
+        # Only the two approach transfers can be retraced. Prefer a recorded return.
+        for key in ('ReadyToSide', 'BridgeReverse'):
+            if key not in plans:
+                continue
+            transfer = manifest['transfers'][key]
+            start, end = transfer['start_node'], transfer['end_node']
+            outgoing = edges.setdefault(end, [])
+            if any(destination == start for destination, _, _ in outgoing):
+                continue
+            reverse_key = key + ':reverse'
+            plans[reverse_key] = plans[key].reversed_transfer()
+            outgoing.append((start, reverse_key, plans[key].duration+hold_s))
     return manifest, edges, plans
 
 
@@ -235,7 +261,7 @@ def plan_from_current(path, action, measured, speed=1., waist_lead_s=None, toler
         raise ValueError('REPLAY_START_TOLERANCE')
     manifest = load_library(Path(path).resolve())
     hold = float(manifest.get('transition_hold_s', 3.) if hold_s is None else hold_s)
-    manifest, edges, plans = replay_graph(path, speed, waist_lead_s, hold)
+    manifest, edges, plans = replay_graph(path, speed, waist_lead_s, hold, action == 'ReturnToPrepare')
     if not set(NAMES) <= set(measured):
         raise ValueError('REPLAY_TRANSITION_START_LAYOUT')
     if any(not math.isfinite(measured[n]) for n in NAMES):
@@ -249,7 +275,12 @@ def plan_from_current(path, action, measured, speed=1., waist_lead_s=None, toler
     if action == 'Flip' and source != manifest['actions']['Flip']['start_node']:
         raise RuntimeError('REPLAY_FLIP_REQUIRES_COMPLETED_SIDE_SCOOP')
     items = manifest.get('transfers', {}) | manifest['actions']
-    target = manifest['home_node'] if action == 'Home' else items[action]['start_node']
+    if action == 'ReturnToPrepare':
+        target = manifest['preparation']['goal_node']
+    elif action == 'Home':
+        target = manifest['home_node']
+    else:
+        target = items[action]['start_node']
     queue, costs = [(0., source, ())], {source: 0.}
     selected = None
     while queue:
@@ -264,14 +295,16 @@ def plan_from_current(path, action, measured, speed=1., waist_lead_s=None, toler
                 costs[following] = candidate
                 heapq.heappush(queue, (candidate, following, route+(key,)))
     if selected is None: raise RuntimeError('REPLAY_TRANSITION_UNREACHABLE')
-    if action != 'Home':
+    if action in items:
         selected += (action,)
     if not selected:
         # A at home still confirms the measured pose and stop; no artificial path.
         home = load_replay(path, manifest['home_node'].split(':')[0], speed, waist_lead_s)
-        selected_plans = (Replay((0., .02), (tuple(nodes[target]),)*2, home.names,
+        pose = tuple(nodes[target])
+        selected_plans = (Replay((0., .02), (pose,)*2, home.names,
                                 home.tool_id, home.kinematics, speed,
-                                reference_margin_rad=home.reference_margin_rad),)
+                                reference_margin_rad=home.reference_margin_rad,
+                                curves=((0., .02, .02, 0., tuple((q,)*6 for q in pose)),)),)
     else:
         selected_plans = tuple(plans[k] if k in plans else load_replay(path, k, speed, waist_lead_s)
                                for k in selected)

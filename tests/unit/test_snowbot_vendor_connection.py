@@ -726,14 +726,15 @@ class DeploymentEntryTests(unittest.TestCase):
                 deploy.require_platform()
 
 
-    def primitive_menu(self, choices, replay):
+    def primitive_menu(self, choices, replay, library_name='primitive-library'):
         from unittest.mock import patch
         from contextlib import redirect_stdout
         from io import StringIO
         from types import SimpleNamespace as S
         import snowbot_bringup.runtime.snowbot_primitive_replay as module
-        library = ROOT/'src/snowbot_bringup/config/robots/snowbot/primitive-library/manifest.json'
-        args = S(library=library, from_node=None, output_dir=Path('/unused'), execution_mode='impedance')
+        library = ROOT/'src/snowbot_bringup/config/robots/snowbot'/library_name/'manifest.json'
+        args = S(library=library, tool_id=json.loads(library.read_text())['tool_id'],
+                 from_node=None, output_dir=Path('/unused'), execution_mode='impedance')
         with patch('builtins.input', side_effect=choices) as choose, \
                 patch.object(module, 'replay_action', side_effect=replay) as run, \
                 redirect_stdout(StringIO()):
@@ -757,6 +758,37 @@ class DeploymentEntryTests(unittest.TestCase):
             raise RuntimeError('STOP_UNCONFIRMED')
         with self.assertRaisesRegex(RuntimeError, 'STOP_UNCONFIRMED'):
             self.primitive_menu(['1','2'], fail)
+
+    def test_primitive_menu_returns_to_prepare_with_the_selected_shovel(self):
+        for library, push, prepare in (('primitive-library', '1', 'Push:start'),
+                                       ('primitive-library-1450', '4', 'A:ready')):
+            calls = []
+            self.primitive_menu([push, '5', push, '', '5', push, 'q'],
+                                lambda args, _: calls.append((args.action, args.from_node)), library)
+            expected = [('Push', prepare), ('ReturnToPrepare', 'Push:end'),
+                        ('Push', prepare), ('PushReverse', 'Push:end')]
+            if prepare != 'Push:start':
+                expected.append(('ReturnToPrepare', 'Push:start'))
+            self.assertEqual(calls, expected + [('Push', prepare)])
+
+    def test_short_push_return_retraces_the_approach_curves_with_the_shovel(self):
+        from snowbot_teleop.replay import NAMES, load_replay, plan_from_current
+        library = ROOT/'src/snowbot_bringup/config/robots/snowbot/primitive-library-1450/manifest.json'
+        nodes = json.loads(library.read_text())['nodes']
+        plan = plan_from_current(library, 'ReturnToPrepare', dict(zip(NAMES, nodes['Push:end'])), hold_s=0.)
+        self.assertEqual(plan.route, ('PushReverse', 'BridgeReverse:reverse', 'ReadyToSide:reverse'))
+        knots = plan.trajectory_knots()
+        for a, b in zip(knots, knots[1:]):
+            self.assertLess(a[0], b[0])
+        for actual, expected in zip(knots[-1][1], nodes['A:ready']):
+            self.assertAlmostEqual(actual, expected)
+        for back, name in zip(plan.segments[1:], ('BridgeReverse', 'ReadyToSide')):
+            forward = load_replay(library, name)
+            for u in (0., .25, .5, .75, 1.):
+                q, v, a = forward.state((1-u)*forward.duration)
+                for actual, expected in zip(back.state(u*back.duration), (q, tuple(-x for x in v), a)):
+                    for x, y in zip(actual, expected):
+                        self.assertAlmostEqual(x, y)
 
     def test_primitive_menu_routes_reuse_exact_segments_with_no_artificial_pause(self):
         from snowbot_teleop.replay import NAMES, plan_from_current
