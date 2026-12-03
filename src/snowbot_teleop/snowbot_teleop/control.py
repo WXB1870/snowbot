@@ -116,9 +116,11 @@ class PicoControl:
         self.flip_step = 0
 
     def collision_return_candidate(self):
+        fault=(self.first_fault or {}).get('code','')
         return (self.collision_return_enabled and self.phase=='locked' and self.fault_active and
-                self.reason.startswith('PICO_TOOL_SESSION_ENDED:SELF_COLLISION:') and
-                self.reason==(self.first_fault or {}).get('code') and
+                fault.startswith(('PICO_TOOL_SESSION_ENDED:SELF_COLLISION:',
+                                  'PICO_ARMS_SESSION_ENDED:SELF_COLLISION:')) and
+                (self.reason==fault or self.reason.startswith('COLLISION_RETURN_BLOCKED:')) and
                 not (self.recovery_required or self.stop_failure or self.request_failure))
 
     def ground_recovery_candidate(self):
@@ -391,21 +393,18 @@ class PicoControl:
         release=any(f.grip<self.settings['grip_release_threshold'] for f in pair)
         independent=self.dual_modes and self.teleop_mode=='independent_arms'
         follow_release=(all(f.grip<self.settings['grip_release_threshold'] for f in pair) if independent else release or any(clutch_changed))
-        if self.collision_return_candidate() or self.reason=='COLLISION_RETURN_CHECKED':
-            # Only a continuous A hold may cross the read-only recovery barrier.
+        if self.collision_return_candidate():
+            # A is the only motion request while a self-collision is latched.
             return_held=(states[4] and sum(states)==1 and not releases[4] and not any(clutch_changed) and
                          self.rest(now) and all(f.grip<self.settings['grip_release_threshold'] and
                                                f.trigger<self.settings['trigger_release_threshold'] for f in pair))
             if not return_held:
                 self.a_since=None
-                if self.phase=='standby':
-                    self.prepare_blocked=True;self.reason='PREPARE_RELEASED'
-                    return
-            elif self.phase=='locked' and not self.pending:
+            elif not self.pending:
                 if presses[4]:self.a_since=now
                 if self.a_since is not None and now-self.a_since>=self.prepare_hold:
                     self.emit('recover','prepare')
-                    return
+            return
         if (self.phase=='standby' and self.reason=='PREPARE_HOLD_AFTER_GRIPPER_STOP' and
                 (any(f.grip>=self.settings['grip_release_threshold'] for f in pair) or any(clutch_changed))):
             self.a_since=None;self.prepare_blocked=True;self.reason='PREPARE_RELEASED'
@@ -424,8 +423,16 @@ class PicoControl:
             self.squeeze_released=[f.grip<self.settings['grip_release_threshold'] or changed for f,changed in zip(pair,clutch_changed)]
             self.emit('stop')
             if not early_flip:return
-        if self.phase=='preparing' and (not states[4] or not all(f.grip<self.settings['grip_release_threshold'] for f in pair) or any(clutch_changed)):
-            self.phase,self.reason='standby','PREPARE_RELEASED'
+        collision_return=(self.pending and self.pending.operation=='prepare' and
+                          self.pending.value=='collision_return')
+        if self.phase=='preparing' and (not states[4] or any(f.grip>=self.settings['grip_release_threshold'] for f in pair) or
+                                       any(clutch_changed) or
+                                       collision_return and (sum(states)!=1 or releases[4])):
+            if collision_return:
+                self.phase,self.reason='locked',self.first_fault['code']
+                self.a_since=None
+            else:
+                self.phase,self.reason='standby','PREPARE_RELEASED'
             self.prepare_blocked=True;self.emit('stop');return
         if not states[4]:
             self.a_since=None;self.prepare_blocked=False
@@ -653,25 +660,33 @@ class PicoControl:
             self.armed=[False]*8
             return True
         if operation=='recover':
+            if value=='prepare':
+                if success and self.collision_return_candidate() and self.rest(now):
+                    if self.a_since is not None and self.frames and 0<=now-self.stamp<=self.max_age:
+                        self.phase,self.reason='preparing','COLLISION_RETURN_CHECKED'
+                        self.prepare_blocked=True
+                        self.emit('prepare','collision_return')
+                elif self.collision_return_candidate():
+                    self.reason='COLLISION_RETURN_BLOCKED:'+(reason or 'STOP_NOT_CONFIRMED')
+                self.a_since=None
+                return True
             if success and self.rest(now):
-                continue_a=(value=='prepare' and self.collision_return_candidate() and self.a_since is not None and
-                            self.frames and 0<=now-self.stamp<=self.max_age)
                 self.phase,self.reason='standby','RECOVERED_TO_STANDBY'
                 self.fault_active=False;self.fault_acknowledged_at=now
                 self.stop_failure=self.request_failure=None;self.recovery_required=''
                 self.loading_opened=[False,False];self.armed=[False]*8
                 self.squeeze_released=[True,True];self.prepare_blocked=True
                 self.contact_recovery=False
-                if continue_a:
-                    self.armed[4]=True
-                    self.prepare_blocked=False
-                    self.reason='COLLISION_RETURN_CHECKED'
             else:self.reason='RECOVERY_BLOCKED:'+(reason or 'STOP_NOT_CONFIRMED')
             return True
         if not success:
             if operation=='stop' and self.phase=='locked':
                 self.record_fault(reason or 'PICO_OPERATION_FAILED', now,kind='stop')
                 # The stop result is a consequence, not a replacement root.
+                self.changed_at=now
+                return True
+            if operation=='prepare' and value=='collision_return' and rejected:
+                self.phase,self.reason='locked','COLLISION_RETURN_BLOCKED:'+reason
                 self.changed_at=now
                 return True
             # Only the backend can attest either a read-only rejection or a
@@ -707,6 +722,9 @@ class PicoControl:
             self.squeeze_released=[False,False]
         elif operation=='prepare':
             self.phase,self.reason='standby','PREPARED'
+            if value=='collision_return':
+                self.fault_active=False;self.fault_acknowledged_at=now
+                self.squeeze_released=[False,False]
         elif operation=='manual_grippers':
             close_held=self.reason=='GRIPPER_CLOSE_HELD'
             if value[1]=='closed':self.virtual=False
@@ -840,6 +858,13 @@ def loading_guide(view, modes):
     if view.get('phase')=='ground_recovery':
         return dict(title='正在人工抬升退让',detail='继续按住左手 X；松开 X 或按 A/B/Y 停止。结束后按右手 B 复核',key='X',step='ground_recovery')
     if view.get('collision_return_candidate'):
+        if view.get('reason','').startswith('COLLISION_RETURN_BLOCKED:'):
+            reason=view['reason'].split(':',1)[1]
+            if 'PREPARE_RECOVERY_PENETRATION_LIMIT' in reason:
+                reason='起点重叠超过允许脱离范围'
+            return dict(title='自碰撞恢复未通过，保持锁定',
+                        detail=reason+'。现场确认并解除阻碍后，松开再长按 A 复检',
+                        key='A',step='collision_return_blocked')
         return dict(title='本体自碰撞，跟随已停止',detail='停稳后松开双侧握把和扳机，再持续按住右手 A 检查回位路径；松开 A 取消回位',
                     key='A',step='collision_return')
     if view.get('phase')=='locked' and view.get('ground_recovery_candidate'):

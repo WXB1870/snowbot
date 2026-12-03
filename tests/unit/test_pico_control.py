@@ -1142,9 +1142,47 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     r.buttons[1]=1;r.step()
                 r.complete()
                 self.assertEqual([e.operation for e in r.step()],['prepare'] if outcome=='continue' else [])
+                self.assertTrue(r.core.fault_active)
                 if outcome=='continue':
                     r.buttons[1]=0
                     self.assertEqual([e.operation for e in r.step()],['stop'])
+                self.assertEqual(r.core.phase,'locked')
+
+    def test_independent_arm_collision_can_retry_a_after_path_rejection(self):
+        collision='PICO_ARMS_SESSION_ENDED:SELF_COLLISION: arm_l_link_6 / head_link_2 t=0.0'
+        r=Rig(guided=True,dual=True)
+        r.core.collision_return_enabled=True
+        r.core.lock(collision,r.now)
+        r.core.drain()
+        r.complete()
+        self.assertEqual(r.click(1,1),[])
+        self.assertTrue(r.core.collision_return_candidate())
+
+        def request_return():
+            r.buttons[1]=1
+            self.assertEqual(r.step(),[])
+            self.assertEqual([(e.operation,e.value) for e in r.step(r.core.prepare_hold+.01)],
+                             [('recover','prepare')])
+            r.complete()
+            [prepare]=r.step()
+            self.assertEqual((prepare.operation,prepare.value),('prepare','collision_return'))
+            return prepare
+
+        attempt=request_return()
+        r.core.complete(attempt.token,False,'PREPARE_RECOVERY_PENETRATION_LIMIT',r.now,rejected=True)
+        self.assertEqual(r.core.phase,'locked')
+        self.assertEqual(r.core.first_fault['code'],collision)
+        self.assertTrue(r.core.collision_return_candidate())
+        self.assertEqual(r.core.snapshot()['operator_guide']['step'],'collision_return_blocked')
+        self.assertEqual(r.step(r.core.prepare_hold+.01),[])
+        r.buttons[1]=0
+        r.step()
+
+        request_return()
+        r.complete()
+        self.assertEqual((r.core.phase,r.core.reason),('standby','PREPARED'))
+        self.assertFalse(r.core.fault_active)
+        self.assertEqual(r.step(r.core.prepare_hold+.01),[])
 
     async def test_real_collision_exit_rechecks_actual_pose_before_return(self):
         from types import SimpleNamespace as S
