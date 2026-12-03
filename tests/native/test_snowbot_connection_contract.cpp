@@ -85,7 +85,18 @@ static void sessions_deadlines() {
     auto invalid=command(0,1,ros);CHECK(!transit.accepts(invalid,ros,steady));
     invalid=command(11,0,ros);CHECK(!transit.accepts(invalid,ros,steady));
     invalid=command(11,1,ros);invalid.expires=ros+200000001;CHECK(!transit.accepts(invalid,ros,steady));
-    invalid=command(11,1,ros+1);CHECK(!transit.accepts(invalid,ros,steady));
+    position_session::Gate early;
+    auto ahead=command(11,1,ros+500000);
+    CHECK(early.accepts(ahead,ros,steady));
+    CHECK(!early.accepts(ahead,ros-1,steady));
+    CHECK(!early.accepts(ahead,ahead.expires,steady));
+    early.commit(ahead,ros,steady);
+    CHECK(early.deadline()==steady+(ahead.expires-ahead.stamp));
+    CHECK(!early.live(early.deadline()));
+    for(uint8_t operation : {0,2}){
+        const auto next=command(11,2,ahead.stamp+1000,operation);
+        CHECK(early.accepts(next,ros+1000,steady+1000));
+        CHECK(!early.accepts(next,ros+999,steady+999));}
     // Normal pause/explicit takeover remains distinct from a fault/restart interrupt.
     position_session::Gate pause;auto move=command(20,1,ros);CHECK(pause.accepts(move,ros,steady));pause.commit(move,ros,steady);
     auto hold=command(20,2,ros+1000,2);CHECK(pause.accepts(hold,hold.stamp,steady+1000));pause.commit(hold,hold.stamp,steady+1000);
