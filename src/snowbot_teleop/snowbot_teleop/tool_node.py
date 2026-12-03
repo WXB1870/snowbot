@@ -1,7 +1,12 @@
 """Snowbot gripper policy attached to the generic bimanual tool node."""
+import json
+import math
+import time
+
 from bindu_runtime.bimanual_tool_node import BimanualToolNode
-from bindu_runtime.common import spin
+from bindu_runtime.common import seconds, spin
 from snowbot_hardware.gripper import validate_config, JOINTS
+from .hard_contact import HardContact, ShovelKinematics, RETRACT_DISTANCE_M, RETRACTED, RETRACTING
 
 
 def load_grippers(config, profile, mode):
@@ -23,6 +28,151 @@ class SnowbotToolNode(BimanualToolNode):
     def __init__(self):
         super().__init__(gripper_config_loader=lambda config,profile: load_grippers(config,profile,self.runtime_mode),
                          tool_config_loader=load_tool)
+        self.contact_guard = None
+        self.contact_latched = False
+        config = self.cfg.get('hard_contact', {})
+        if type(config.get('enabled', False)) is not bool:
+            raise ValueError('SHOVEL_HARD_CONTACT_ENABLED')
+        if config.get('enabled'):
+            if self.simulation or not self.trajectory_reference or self.input_source != 'vr':
+                raise ValueError('SHOVEL_HARD_CONTACT_REQUIRES_REAL_PICO_POSITION_SESSION')
+            self.configure_contact(config)
+
+    def configure_contact(self, config):
+        from rclpy.qos import QoSProfile, ReliabilityPolicy
+        from snowbot_ctl_msgs.msg import PositionObservation, PositionSessionState
+        from snowbot_hardware.protocol import GraphSnapshot
+        from snowbot_hardware.session import SessionHealth
+        from std_msgs.msg import String
+
+        if not hasattr(BimanualToolNode, 'follow_interlock'):
+            raise RuntimeError('SHOVEL_HARD_CONTACT_REQUIRES_PAIRED_BINDU')
+        self.contact_guard = HardContact(config, ShovelKinematics(self.cfg, self.names))
+        self.contact_health = SessionHealth(self.now)
+        self.contact_q = None
+        self.contact_pico = None
+        self.contact_graph = GraphSnapshot(self)
+        self.contact_servo = self.declare_parameter('servo_receiver_node', '').value or '/servo_node'
+        qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.create_subscription(PositionObservation, '/bindu/position/observation', self.contact_observe, qos)
+        self.create_subscription(PositionSessionState, '/bindu/position/servo_state', self.contact_servo_state, qos)
+        self.create_subscription(String, 'teleop/pico/state', self.contact_pico_state, 1)
+        self.follow_interlock = self.protect_shovel
+        self.protective_candidate = self.contact_guard.candidate
+
+    def servo_source(self, topic, kind):
+        endpoints = self.contact_graph.get_publishers_info_by_topic(topic)
+        return (len(endpoints) == 1 and endpoints[0].topic_type == 'snowbot_ctl_msgs/msg/'+kind and
+                endpoints[0].node_namespace.rstrip('/')+'/'+endpoints[0].node_name == self.contact_servo)
+
+    def contact_observe(self, msg):
+        if not self.servo_source('/bindu/position/observation', 'PositionObservation'):
+            self.contact_health.invalid = 'SHOVEL_HARD_CONTACT_FEEDBACK_SOURCE'
+            return
+        try:
+            self.contact_q, _, _ = self.contact_health.observe(msg)
+        except ValueError:
+            return  # SessionHealth retains the specific rejection for the interlock.
+
+    def contact_servo_state(self, msg):
+        if self.servo_source('/bindu/position/servo_state', 'PositionSessionState'):
+            try:
+                self.contact_health.state('servo', msg)
+            except ValueError:
+                self.contact_health.states.pop('servo', None)
+        else:
+            self.contact_health.states.pop('servo', None)
+
+    def contact_pico_state(self, msg):
+        try:
+            self.contact_pico = json.loads(msg.data)
+        except ValueError:
+            self.contact_pico = None
+
+    def contact_sample(self):
+        guard = self.contact_guard
+        msg = self.contact_health.require_observation(guard.max_age)
+        if (msg.valid_mask != 0xfffff or getattr(msg, 'sensor_valid_mask', 0) != 3 or len(msg.wrench) != 12 or
+                len(msg.sensor_age) != 2 or not all(math.isfinite(x) for x in msg.wrench) or
+                not all(0 <= age <= guard.max_age - max(0., self.now()-seconds(msg.header.stamp))
+                        for age in msg.sensor_age)):
+            raise RuntimeError('SHOVEL_HARD_CONTACT_WRENCH_UNAVAILABLE')
+        stamp, servo = self.contact_health.states.get('servo', (0., None))
+        if (servo is None or not servo.feedback_ready or not 0 <= self.now()-stamp <= self.cfg['feedback_max_age'] or
+                servo.stop_policy != 'measured_hold'):
+            raise RuntimeError('SHOVEL_HARD_CONTACT_POWERED_HOLD_UNAVAILABLE')
+        return self.contact_q, msg.wrench
+
+    def protect_shovel(self, goal, session, accepted, protective_accepted):
+        if not goal.request.task_id.startswith('pico_') or session.target is None:
+            return None
+        guard = self.contact_guard
+        now = time.monotonic()
+        try:
+            q, wrench = self.contact_sample()
+            if guard.contact is None:
+                if not guard.scan(q, wrench, session.anchor_tool, session.target, now,
+                                  self.contact_health.measurement_stamp):
+                    return None
+                self.contact_latched = True
+                goal.publish_feedback(self.contact_feedback(session, accepted))
+                self.event('SHOVEL_HARD_CONTACT', json.dumps(dict(
+                    force_n=guard.trip_load, sample=self.contact_health.sample,
+                    retract_m=RETRACT_DISTANCE_M)), goal.request.task_id)
+            view = self.contact_pico
+            if (not isinstance(view, dict) or view.get('coordinator_id') != goal.request.task_id[5:] or
+                    view.get('profile_hash') != self.profile.digest or view.get('simulated') is not False or
+                    not 0 <= self.now()-view.get('stamp', 0.) <= self.cfg['feedback_max_age']):
+                raise RuntimeError('SHOVEL_HARD_CONTACT_BASE_STATE_UNAVAILABLE')
+            base = view.get('base')
+            if base and base['writable'] and base['stop_confirmed'] is not True:
+                raise RuntimeError('SHOVEL_HARD_CONTACT_BASE_MOVING_OR_UNCONFIRMED')
+            if not protective_accepted and now-guard.trip_at >= guard.takeover_s:
+                raise RuntimeError('SHOVEL_HARD_CONTACT_TAKEOVER_TIMEOUT')
+            pose, force = guard.observe(q, wrench, session.anchor_tool)
+            target, progress, arrived = guard.target(pose, force, now)
+            if protective_accepted and arrived:
+                self.event('SHOVEL_HARD_CONTACT_RETRACT_END', json.dumps(dict(
+                    measured_retract_m=progress, sample=self.contact_health.sample)), goal.request.task_id)
+                raise RuntimeError(RETRACTED)
+            return target
+        except (ValueError, RuntimeError) as exc:
+            self.contact_latched = True
+            if str(exc) == RETRACTED:
+                raise
+            raise RuntimeError('SHOVEL_HARD_CONTACT_STOP:'+str(exc)) from exc
+
+    def contact_feedback(self, session, accepted):
+        from bindu_interfaces.action import TeleopSession
+        return TeleopSession.Feedback(session_id=session.identity, mode=RETRACTING,
+                                       accepted_commands=accepted)
+
+    def goal(self, request):
+        if self.contact_latched:
+            from rclpy.action import GoalResponse
+            return GoalResponse.REJECT
+        return super().goal(request)
+
+    async def recover(self, request, reply):
+        if not self.contact_latched:
+            return await super().recover(request, reply)
+
+        def check_load():
+            q, wrench = self.contact_sample()
+            _, force = self.contact_guard.observe(q, wrench, self.contact_guard.anchor)
+            if not self.contact_guard.released(force):
+                raise RuntimeError('SHOVEL_HARD_CONTACT_LOAD_NOT_RELEASED')
+
+        try:
+            check_load()
+            reply = await super().recover(request, reply)
+            if reply.ok:
+                check_load()
+                self.contact_guard.clear()
+                self.contact_latched = False
+        except (ValueError, RuntimeError) as exc:
+            reply.ok, reply.code = False, str(exc)
+        return reply
 
 
 def main(args=None):

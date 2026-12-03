@@ -111,6 +111,7 @@ class PicoControl:
         self.collision_return_enabled = False
         self.ground_recovery_enabled = False
         self.ground_recovery_since = None
+        self.contact_recovery = False
         self.flip_enabled = False
         self.flip_step = 0
 
@@ -228,6 +229,20 @@ class PicoControl:
         self.squeeze_released = [False, False]
         self.a_since = None
         self.emit('stop')
+
+    def begin_hard_contact(self, now):
+        self.contact_recovery = True
+        self.phase,self.reason,self.changed_at='contact_retracting','SHOVEL_HARD_CONTACT',now
+        self.supported=False
+        self.a_since=None
+        self.squeeze_released=[False,False]
+
+    def finish_hard_contact(self, reason, now):
+        self.contact_recovery = True
+        self.record_fault(reason,now)
+        self.phase,self.reason,self.changed_at='locked',reason,now
+        # A B press made during retreat cannot restore authority.
+        self.armed[5]=bool(self.frames and not (self.frames[1].buttons & 2))
 
     def update_feedback(self, feedback, now):
         self.feedback=feedback
@@ -433,12 +448,14 @@ class PicoControl:
             if presses[5]:
                 if self.pending:
                     self.reason='RECOVERY_WAIT_OPERATION'
-                elif any(f.grip>=self.settings['grip_release_threshold'] or
-                         f.trigger>=self.settings['trigger_release_threshold'] for f in pair):
+                elif any(f.trigger>=self.settings['trigger_release_threshold'] or
+                         not self.contact_recovery and f.grip>=self.settings['grip_release_threshold'] for f in pair):
                     self.reason='RECOVERY_RELEASE_CONTROLS'
                 else:
                     self.reason='RECOVERY_CHECK'
                     self.emit('recover')
+            return
+        if self.phase=='contact_retracting':
             return
         if self.phase=='ground_recovery':
             if not states[0] or states[4] or states[5] or any(f.grip>=self.settings['grip_release_threshold'] or
@@ -644,6 +661,7 @@ class PicoControl:
                 self.stop_failure=self.request_failure=None;self.recovery_required=''
                 self.loading_opened=[False,False];self.armed=[False]*8
                 self.squeeze_released=[True,True];self.prepare_blocked=True
+                self.contact_recovery=False
                 if continue_a:
                     self.armed[4]=True
                     self.prepare_blocked=False
@@ -730,7 +748,8 @@ class PicoControl:
                 else:
                     self.phase='engaging';self.emit('follow',self.virtual)
         elif operation=='follow':
-            self.phase,self.reason='following','FOLLOWING'
+            if self.phase!='contact_retracting':
+                self.phase,self.reason='following','FOLLOWING'
             self.supported=False
         self.changed_at=now
         return True
@@ -790,6 +809,12 @@ class PicoControl:
 
 def loading_guide(view, modes):
     """One operator instruction shared by the headset and computer view."""
+    if view['phase']=='contact_retracting':
+        return dict(title='铲头受阻，正在回缩',detail='回缩目标 5 cm，按 Y 可停止',key='Y',step='contact_retracting')
+    if view['phase']=='locked' and view['reason']=='SHOVEL_HARD_CONTACT_RETRACTED':
+        return dict(title='铲头已回缩，控制权暂停',detail='停稳卸载后按右手 B 恢复',key='B',step='contact_locked')
+    if view['phase']=='locked' and view['reason'].startswith('SHOVEL_HARD_CONTACT_'):
+        return dict(title='铲头保护暂停',detail=view['reason']+'。现场确认后按右手 B 复核',key='B',step='contact_locked')
     if view['phase']=='flipping':
         title={'FLIP_WAIT_HOLD':'已受理翻铲，等待保持参考','FLIP_PLANNING':'正在规划翻铲',
                'FLIP_WAIT_REST':'轨迹已校验，等待关节停稳',

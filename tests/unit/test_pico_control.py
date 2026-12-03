@@ -15,6 +15,76 @@ from bindu_teleoperation.bimanual_session import BimanualSession
 from tests.support.pico import Rig
 
 
+class HardContactTests(unittest.TestCase):
+    def guard(self):
+        from snowbot_teleop.hard_contact import HardContact
+
+        class Model:
+            names = ('x',)
+
+            @staticmethod
+            def __call__(q, anchor):
+                frame = np.eye(4)
+                pose = frame.copy()
+                pose[:3, 3] = q['x'], 0., 0.
+                return (frame, frame), pose
+
+        return HardContact(dict(trip_force_n=20., release_force_n=6., feedback_max_age_s=.2,
+            takeover_timeout_s=.12, retract_timeout_s=3., max_retract_speed_m_s=.04,
+            arrival_tolerance_m=.002, blade_point_in_tool_m=[.5, 0., 0.],
+            wrist_force_offsets_raw=[[0., 0., 0.], [0., 0., 0.]],
+            wrist_force_scales_n_per_raw=[1., 1.], static_force_in_base_n=[0., 0., -20.]), Model())
+
+    def test_resistance_retracts_five_cm_from_measured_trigger(self):
+        guard = self.guard()
+        anchor = np.eye(4)
+        desired = anchor.copy()
+        desired[0, 3] = .08
+        free = [0., 0., -10., 0., 0., 0.] * 2
+        impact = [-13., 0., -10., 0., 0., 0.] * 2
+        self.assertFalse(guard.scan({'x': .0}, free, anchor, desired, 1., 1.))
+        self.assertTrue(guard.scan({'x': .02}, impact, anchor, desired, 1.08, 1.08))
+        pose, force = guard.observe({'x': -.03}, free, anchor)
+        target, progress, arrived = guard.target(pose, force, 2.4)
+        self.assertAlmostEqual(target[0, 3], -.03)
+        self.assertAlmostEqual(progress, .05)
+        self.assertTrue(arrived)
+        self.assertTrue(guard.released(force))
+        with self.assertRaisesRegex(RuntimeError, 'CANDIDATE_PUSHES_FORWARD'):
+            guard.candidate({'x': 0.}, (.02,), (.021,))
+        with self.assertRaisesRegex(RuntimeError, 'LOAD_RISING'):
+            guard.target(pose, np.array([-49., 0., 0.]), 2.4)
+
+    def test_high_load_without_recent_measured_direction_stops_without_retract(self):
+        guard = self.guard()
+        anchor = np.eye(4)
+        wrench = [-13., 0., -10., 0., 0., 0.] * 2
+        self.assertTrue(guard.scan({'x': 0.}, wrench, anchor, anchor, 1., 1.))
+        pose, force = guard.observe({'x': 0.}, wrench, anchor)
+        with self.assertRaisesRegex(RuntimeError, 'DIRECTION_UNKNOWN'):
+            guard.target(pose, force, 1.01)
+        self.assertFalse(guard.released(force))
+
+    def test_b_after_retract_restores_control_even_with_grips_held(self):
+        from snowbot_teleop.hard_contact import RETRACTED
+        rig = Rig(guided=True, dual=True)
+        rig.core.teleop_mode, rig.core.phase = 'bimanual_tool', 'following'
+        rig.grips = [1., 1.]
+        rig.stopped = False
+        rig.step()
+        rig.core.begin_hard_contact(rig.now)
+        self.assertEqual(rig.click(1, 1), [])
+        self.assertEqual(rig.core.phase, 'contact_retracting')
+        rig.core.finish_hard_contact(RETRACTED, rig.now)
+        rig.stopped = True
+        self.assertEqual(rig.step(), [])
+        recover, = rig.click(1, 1)
+        self.assertEqual(recover.operation, 'recover')
+        rig.complete()
+        follow, = rig.step()
+        self.assertEqual(follow.operation, 'follow')
+
+
 class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
     def test_early_flip_keeps_pending_stop_and_consumes_only_one_x(self):
         for same_frame in (False, True):

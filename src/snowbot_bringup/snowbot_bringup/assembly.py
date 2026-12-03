@@ -136,6 +136,8 @@ def assemble(context):
                           'simulation_demo':pico_demo,
                           'position_contract':position_contract,
                           **({'parameters_config':value('parameters_config')} if position_contract else {}),
+                          **({'servo_receiver_node':value('servo_receiver_node')} if
+                             mode=='real' and tool_settings.get('hard_contact',{}).get('enabled') else {}),
                           'execution_mode':execution_mode,
                           'gripper_config':value('gripper_config') if position_contract else '',
                           'tool_ground_policy':'report_only' if pico_demo else 'configured'}]))

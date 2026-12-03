@@ -22,6 +22,7 @@ from trajectory_msgs.msg import JointTrajectoryPoint
 from builtin_interfaces.msg import Duration
 from bindu_contracts.teleoperation import VRFrame, load_tool_config
 from snowbot_teleop.control import PicoControl, PicoFeedback, FLIP_STAGES, PICO_MAPPING, temporary_capture_refusal
+from snowbot_teleop.hard_contact import RETRACTING
 from bindu_kinematics.bimanual_worker import BimanualWorker
 from bindu_interfaces.msg import VRInput, ExecutionState, MotionCommand, TeleopModeState, RecorderHealth, RuntimeEvent
 from bindu_execution.interpolation import Curve, State
@@ -442,7 +443,7 @@ class PicoNode(RuntimeNode):
                 # Ordinary arm handoff must not erase independent trigger edges.
                 # Keep the arm stream fenced and all global gripper stops intact.
                 gripper_frame=copy(projected)
-                gripper_frame.stop=(m.stop or self.control.phase in ('checking','locked','flipping','flip_wait') or
+                gripper_frame.stop=(m.stop or self.control.phase in ('checking','locked','flipping','flip_wait','contact_retracting') or
                     self.control.reason=='FLIP_RELEASED' and self.control.pending is not None or
                     self.control.fault_active or bool(self.control.stop_failure or self.control.recovery_required))
                 self.gripper_projected.publish(gripper_frame)
@@ -1311,13 +1312,15 @@ class PicoNode(RuntimeNode):
         while time.monotonic()<end:
             self.current(intent)
             if self.tool_result.done():raise RuntimeError(self.tool_result.result().result.code)
-            if self.tool_phase=='follow' or self.tool_phase.startswith('follow:'):return
+            if self.tool_phase in ('follow',RETRACTING) or self.tool_phase.startswith('follow:'):return
             await self.pause()
         raise RuntimeError('PICO_FOLLOW_CAPTURE_TIMEOUT')
 
     def tool_feedback(self,msg,context):
         if context is self.tool_request and not context['canceling']:
             self.tool_phase=msg.feedback.mode
+            if self.tool_phase==RETRACTING and self.control.phase in ('engaging','following'):
+                self.control.begin_hard_contact(self.now())
 
     async def recover(self,intent):
         """B rechecks current stop evidence; it never retries motion or enable."""
@@ -1628,13 +1631,16 @@ class PicoNode(RuntimeNode):
         if self.control.context_at!=self.last_context_at:
             self.last_context_at=self.control.context_at
             self.event('PICO_CONTEXT',json.dumps(self.control.snapshot(self.now())))
-        if (self.tool_result and self.tool_result.done() and self.control.phase in ('engaging','following')):
+        if (self.tool_result and self.tool_result.done() and
+                self.control.phase in ('engaging','following','contact_retracting')):
             ended=self.tool_result.result().result
             # The pending follow operation owns cancellation and exact stop proof.
             # Do not let this timer latch its transient pre-target refusal first.
             canceling_capture=(self.control.pending and self.control.pending.operation=='follow' and
                 temporary_capture_refusal(ended.code,ended.accepted_commands))
-            if not canceling_capture:
+            if self.control.phase=='contact_retracting' or ended.code.startswith('SHOVEL_HARD_CONTACT_'):
+                self.control.finish_hard_contact(ended.code,self.now())
+            elif not canceling_capture:
                 prefix=('PICO_ARMS_SESSION_ENDED:' if self.control.teleop_mode=='independent_arms'
                         else 'PICO_TOOL_SESSION_ENDED:')
                 if (ended.code.startswith('SELF_COLLISION_NEAR_HOLD:') and

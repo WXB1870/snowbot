@@ -10,6 +10,7 @@
   <exec_depend>bindu_teleoperation</exec_depend>
   <exec_depend>bindu_kinematics</exec_depend>
   <exec_depend>snowbot_hardware</exec_depend>
+  <exec_depend>snowbot_ctl_msgs</exec_depend>
   <exec_depend>bindu_contracts</exec_depend>
   <exec_depend>bindu_interfaces</exec_depend>
   <exec_depend>bindu_execution</exec_depend>

@@ -347,6 +347,9 @@
   "limit_avoidance_weight": 0.05,
   "tracking_feedback": "measured_shared",
   "coupled_locked_joints": [],
+  "hard_contact": {
+    "enabled": false
+  },
   "measured_joint_limit_tolerance_rad": 0.03490658503988659,
   "ground_recovery": {
     "shaft_axis_in_left_flange": [-0.0177934075724031, -0.999841684791628, -3.141942827966441e-11],
