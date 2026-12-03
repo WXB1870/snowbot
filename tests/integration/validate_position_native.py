@@ -38,7 +38,7 @@ def write_drive_cycle_check(source, work, root):
     (work/'driver_test_access.h').write_text((driver/'include/servo_control/ethercat_driver.h').read_text().replace('private:','public:'))
     text=(driver/'src/servo_control/ethercat_driver.cpp').read_text()
     cycle=text[text.index('void EtherCATDriver::cycle() {'):text.index('    // --- PDO 收发 ---')]+'\n    (void)position_written;\n}\n'
-    diag=text[text.index('std::string EtherCATDriver::driveDiagnostics() {'):text.index('void EtherCATDriver::cycle() {')]
+    diag=text[text.index('std::string EtherCATDriver::driveDiagnostics('):text.index('void EtherCATDriver::cycle() {')]
     output=work/'test_drive_cycle.cpp'
     extra='#include "position_waist_units.h"\n' if (driver/'include/position_waist_units.h').is_file() else ''
     capture_start=text.index('    position_session::CspPdoSnapshot csp_snapshot;')

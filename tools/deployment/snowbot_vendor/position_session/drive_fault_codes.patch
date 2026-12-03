@@ -1,0 +1,264 @@
+--- a/servo_control/src/servo_control/ethercat_driver.cpp
++++ b/servo_control/src/servo_control/ethercat_driver.cpp
+@@ -80,5 +80,23 @@
+ 
+ // ========== 电机 PDO 配置 (SDO, PREOP) ==========
+-void EtherCATDriver::motorPDOConfig(int slave) {
++// PREOP only. Keep the existing feedback prefix on firmware that rejects 0x603F.
++static bool finish_motor_tx_mapping(int slave, uint8_t base_count) {
++    uint32_t error_entry = htoel(0x603f0010u);
++    uint8_t count = base_count + 1;
++    if (ec_SDOwrite(slave, 0x1a00, count, FALSE, sizeof(error_entry), &error_entry, EC_TIMEOUTSAFE) > 0 &&
++        ec_SDOwrite(slave, 0x1a00, 0, FALSE, sizeof(count), &count, EC_TIMEOUTSAFE) > 0) {
++        uint32_t mapped = 0;
++        int size = sizeof(mapped);
++        if (ec_SDOread(slave, 0x1a00, count, FALSE, &size, &mapped, EC_TIMEOUTSAFE) > 0 &&
++            size == sizeof(mapped) && mapped == error_entry) return true;
++    }
++    uint8_t zero = 0;
++    ec_SDOwrite(slave, 0x1a00, 0, FALSE, sizeof(zero), &zero, EC_TIMEOUTSAFE);
++    ec_SDOwrite(slave, 0x1a00, 0, FALSE, sizeof(base_count), &base_count, EC_TIMEOUTSAFE);
++    fprintf(stderr, "[Drive diagnostics] slave=%d 0x603F:00 unavailable in TxPDO\n", slave);
++    return false;
++}
++
++bool EtherCATDriver::motorPDOConfig(int slave) {
+     int s = slave;
+     uint32_t entry;
+@@ -112,6 +130,5 @@
+     entry = ((uint32_t)0x2012 << 16) | (0x00 << 8) | 0x20;  // Actual current
+     ec_SDOwrite(s, 0x1A00, 4, FALSE, sizeof(entry), &entry, EC_TIMEOUTSAFE);
+-    n = 4;
+-    ec_SDOwrite(s, 0x1A00, 0, FALSE, sizeof(n), &n, EC_TIMEOUTSAFE);
++    const bool error_mapped = finish_motor_tx_mapping(s, 4);
+ 
+     // SM PDO assignment
+@@ -124,4 +141,5 @@
+ 
+     printf("[PDO] Motor slave %d configured\n", s);
++    return error_mapped;
+ }
+ 
+@@ -155,5 +173,5 @@
+ 
+ // ========== 标准 CSP 电机 PDO 配置 (0x1600/0x1A00, 与 csp_test 一致) ==========
+-void EtherCATDriver::cspPDOConfig(int slave) {
++bool EtherCATDriver::cspPDOConfig(int slave) {
+     int s = slave;
+     uint32_t entry;
+@@ -195,6 +213,5 @@
+     entry = ((uint32_t)0x2000 << 16) | (0x00 << 8) | 0x08;  // Reserved padding
+     ec_SDOwrite(s, 0x1A00, 6, FALSE, sizeof(entry), &entry, EC_TIMEOUTSAFE);
+-    uint8_t n_tx = 6;
+-    ec_SDOwrite(s, 0x1A00, 0, FALSE, sizeof(n_tx), &n_tx, EC_TIMEOUTSAFE);
++    const bool error_mapped = finish_motor_tx_mapping(s, 6);
+ 
+     // 4. 指派 SM2/SM3
+@@ -207,4 +224,5 @@
+ 
+     printf("[PDO] CSP Motor slave %d configured (0x607A/0x6064)\n", s);
++    return error_mapped;
+ }
+ 
+@@ -328,12 +346,13 @@
+ 
+     // === 2. 电机 PDO 配置 (PREOP) ===
++    bool error_mapped[TOTAL_SLAVES]{};
+     for (int m = 0; m < TOTAL_SLAVES; m++) {
+         if (motor_slave_map[m] > 0) {
+             if (m >= 16 && m <= 19) {
+                 is_csp_motor_[m] = true;
+-                cspPDOConfig(motor_slave_map[m]);
++                error_mapped[m] = cspPDOConfig(motor_slave_map[m]);
+             } else {
+                 is_csp_motor_[m] = false;
+-                motorPDOConfig(motor_slave_map[m]);
++                error_mapped[m] = motorPDOConfig(motor_slave_map[m]);
+             }
+         }
+@@ -343,4 +362,22 @@
+     ecx_context.manualstatechange = 1;
+     ec_config_map(&IOmap_);
++    for (int m = 0; m < TOTAL_SLAVES; ++m) {
++        const int slave = motor_slave_map[m];
++        if (!slave) continue;
++        const unsigned prefix = is_csp_motor_[m] ? sizeof(csp_tx_t) : sizeof(motor_tx_pdo_t);
++        const unsigned bits = 8 * (prefix + (error_mapped[m] ? 2 : 0));
++        uint8_t mapped_count = 0;
++        int count_size = sizeof(mapped_count);
++        const int expected_count = (is_csp_motor_[m] ? 6 : 4) + int(error_mapped[m]);
++        const bool count_ok = ec_SDOread(slave, 0x1a00, 0, FALSE, &count_size, &mapped_count, EC_TIMEOUTSAFE) > 0
++                              && count_size == sizeof(mapped_count) && mapped_count == expected_count;
++        if (!count_ok || !ec_slave[slave].inputs || ec_slave[slave].Istartbit || ec_slave[slave].Ibits != bits) {
++            fprintf(stderr, "[Drive diagnostics] invalid TxPDO layout slot=%d slave=%d count=%u/%d bits=%u/%u\n",
++                    m, slave, unsigned(mapped_count), expected_count, unsigned(ec_slave[slave].Ibits), bits);
++            ec_close();
++            return false;
++        }
++        error_code_pdo_[m] = error_mapped[m] ? ec_slave[slave].inputs + prefix : nullptr;
++    }
+     // 配置 EtherCAT 分布式时钟，Sync0 周期与主站 PDO 周期保持 1 ms。
+     ec_configdc();
+@@ -653,12 +690,12 @@
+ 
+ // ========== 单次 PDO 收发 (由 ROS loop 按 1kHz 调用) ==========
+-std::string EtherCATDriver::driveDiagnostics() {
+-    const auto s=observation();const auto now=position_session::steady_ns();
++std::string EtherCATDriver::driveDiagnostics(const position_session::Observation& s) {
++    const auto now=position_session::steady_ns();
+     const double age=s.sampled_ns>0 && now>=s.sampled_ns?(now-s.sampled_ns)*1e-6:-1.;
+     std::ostringstream out;
+     out << "sample=" << s.sample << " age_ms=" << age << " wkc=" << s.wkc << "/" << s.expected_wkc
+-        << " valid=0x" << std::hex << s.valid_mask << " fault_mask=0x" << drive_maintenance::faults(s)
++        << " valid=0x" << std::hex << s.valid_mask << " fault_mask=0x" << (drive_maintenance::faults(s) & s.valid_mask)
+         << " reset_target=0x" << drive_reset_.target() << std::dec << " reset=" << drive_maintenance::name(drive_reset_.state())
+-        << "\nmanufacturer_error_code=unavailable_not_mapped; controlwords=requests_cached_separately; q=rad v=rad/s";
++        << "\nmanufacturer_error_object=0x603F:00; controlwords=requests_cached_separately; q=rad v=rad/s";
+     for(unsigned i=0;i<20;++i) {
+         const char* group=i<8?"L":i<16?"R":i<18?"Head":"Waist";
+@@ -668,4 +705,8 @@
+             << " fault=" << bool(s.status[i]&8) << " operation_enabled=" << bool(s.status[i]&4)
+             << " requested=" << motor_enable_mask_[i].load() << " q=" << s.position[i] << " v=" << s.speed[i];
++        if (s.error_code_valid_mask & (1u << i))
++            out << " manufacturer_error_code=0x" << std::hex << s.error_code[i] << std::dec;
++        else
++            out << " manufacturer_error_code=unavailable";
+         if(i>=16){const auto k=i-16;
+             out << " csp_send_attempt_ns=" << s.csp.send_attempt_ns
+@@ -980,4 +1021,5 @@
+     auto& obs=observation_rt_;
+     obs.csp=csp_snapshot;
++    obs.error_code_valid_mask=0;
+     obs.wkc=wkc_.load();obs.expected_wkc=expectedWKC_;
+     obs.attempted_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(io_end.time_since_epoch()).count();
+@@ -1004,4 +1046,26 @@
+             if(complete && std::isfinite(obs.current[m]))obs.current_valid_mask|=1u<<m;
+         }else{continue;}
++        if (complete && error_code_pdo_[m]) {
++            const auto* bytes = error_code_pdo_[m];
++            obs.error_code[m] = uint16_t(bytes[0]) | (uint16_t(bytes[1]) << 8);
++            obs.error_code_valid_mask |= 1u << m;
++        }
++        if (complete) {
++            const auto bit = 1u << m;
++            if (obs.status[m] & 8u) {
++                auto& event = obs.last_drive_fault[m];
++                const bool available = (obs.error_code_valid_mask & bit) != 0;
++                if (!(active_drive_faults_ & bit) || (available && event.code != obs.error_code[m])) {
++                    ++event.count;
++                    event.sample = obs.sample;
++                    event.status = obs.status[m];
++                    event.code_valid = available;
++                    event.code = available ? obs.error_code[m] : 0;
++                }
++                active_drive_faults_ |= bit;
++            } else {
++                active_drive_faults_ &= ~bit;
++            }
++        }
+         if(complete && std::isfinite(obs.position[m]) && std::isfinite(obs.speed[m]) && std::isfinite(obs.current[m]))
+             obs.valid_mask|=1u<<m;
+--- a/servo_control/include/servo_control/ethercat_driver.h
++++ b/servo_control/include/servo_control/ethercat_driver.h
+@@ -115,5 +115,5 @@
+     bool requestDriveReset() { return drive_reset_.request(); }
+     bool driveResetBusy() const { return drive_reset_.busy(); }
+-    std::string driveDiagnostics(); // Cached PDO only; ROS thread, no SDO access.
++    std::string driveDiagnostics(const position_session::Observation& sample); // Cached PDO only; ROS thread, no SDO access.
+     bool init(const std::string& ifname);
+     void cycle();             // 单次 PDO 收发 (由 ROS loop 调用)
+@@ -159,6 +159,6 @@
+     drive_maintenance::Reset drive_reset_;
+     void realtimeLoop();
+-    void motorPDOConfig(int slave);
+-    void cspPDOConfig(int slave);
++    bool motorPDOConfig(int slave);
++    bool cspPDOConfig(int slave);
+     void motorPTConfig(int slave);
+     void sensorEEPROMFix(int slave);
+@@ -177,4 +177,6 @@
+     sensor_tx_pdo_t* s_tx_[2];
+     motor_rx_pdo_t*  m_rx_[TOTAL_SLAVES];
++    const uint8_t* error_code_pdo_[TOTAL_SLAVES]{};
++    uint32_t active_drive_faults_=0;
+     motor_tx_pdo_t*  m_tx_[TOTAL_SLAVES];
+     csp_rx_t*        csp_rx_[TOTAL_SLAVES];
+--- a/servo_control/include/servo_control/position_observation.h
++++ b/servo_control/include/servo_control/position_observation.h
+@@ -39,5 +39,8 @@
+  std::array<float,12> wrench{};uint8_t sensor_valid_mask=0,sensor_initialized_mask=0,sensor_advancing_mask=0;
+  std::array<uint16_t,2> sensor_data_no{};std::array<int64_t,2> sensor_sampled_ns{};
+- std::array<uint16_t,20> status{};
++ std::array<uint16_t,20> status{},error_code{};
++ uint32_t error_code_valid_mask=0;
++ struct DriveFaultEvent { uint64_t sample=0,count=0; uint16_t status=0,code=0; bool code_valid=false; };
++ std::array<DriveFaultEvent,20> last_drive_fault{};
+  std::array<int16_t,20> torque_raw{};uint32_t current_valid_mask=0,torque_raw_valid_mask=0;
+  uint64_t sample=0,attempt=0,bad_wkc=0,receive_overruns=0,period_overruns=0;
+--- a/servo_control/include/servo_control/transmit.h
++++ b/servo_control/include/servo_control/transmit.h
+@@ -5,5 +5,5 @@
+ void EtherCAT_positionBypass();
+ #include <string>
+-std::string EtherCAT_driveDiagnostics();
++std::string EtherCAT_driveDiagnostics(const position_session::Observation& sample);
+ bool EtherCAT_requestDriveReset();
+ bool EtherCAT_driveResetBusy();
+--- a/servo_control/src/servo_control/transmit.cpp
++++ b/servo_control/src/servo_control/transmit.cpp
+@@ -43,5 +43,5 @@
+ void EtherCAT_positionBypass(){if(g_ecat_driver)g_ecat_driver->sessionBypass();}
+ 
+-std::string EtherCAT_driveDiagnostics(){return g_ecat_driver ? g_ecat_driver->driveDiagnostics() : "driver_unavailable";}
++std::string EtherCAT_driveDiagnostics(const position_session::Observation& sample){return g_ecat_driver ? g_ecat_driver->driveDiagnostics(sample) : "driver_unavailable";}
+ bool EtherCAT_requestDriveReset(){return g_ecat_driver && g_ecat_driver->requestDriveReset();}
+ bool EtherCAT_driveResetBusy(){return g_ecat_driver && g_ecat_driver->driveResetBusy();}
+--- a/servo_control/include/ros_controller/rosLoop.h
++++ b/servo_control/include/ros_controller/rosLoop.h
+@@ -252,4 +252,5 @@
+         bool drive_startup_finished_=false;
+         uint32_t drive_reported_fault_mask_=~uint32_t(0);
++        std::array<uint64_t,20> drive_reported_events_{};
+         std::string session_execution_mode_="position";
+         bool session_impedance_active_=false;
+--- a/servo_control/src/ros_controller/rosLoop.cpp
++++ b/servo_control/src/ros_controller/rosLoop.cpp
+@@ -1,3 +1,4 @@
+ #include "ros_controller/rosLoop.h"
++#include <cstdio>
+ #include <future>
+ #include <sys/syscall.h>
+@@ -80,5 +81,5 @@
+         [this](const std_srvs::srv::Trigger::Request::SharedPtr, std_srvs::srv::Trigger::Response::SharedPtr reply){
+             reply->success=EtherCAT_isOperational();
+-            reply->message="boot_id="+std::to_string(position_boot_id_)+" startup_finished="+std::to_string(drive_startup_finished_)+"\n"+EtherCAT_driveDiagnostics();
++            reply->message="boot_id="+std::to_string(position_boot_id_)+" startup_finished="+std::to_string(drive_startup_finished_)+"\n"+EtherCAT_driveDiagnostics(EtherCAT_positionObservation());
+         });
+     drive_reset_service_=create_service<std_srvs::srv::Trigger>("~/reset_drive_faults",
+@@ -103,4 +104,19 @@
+     position_observation_timer_=create_wall_timer(std::chrono::milliseconds(10),[this]{
+         const auto s=EtherCAT_positionObservation();const auto now=position_session::steady_ns();
++        // PDO faults survive a recovered axis or a bad frame between ROS timer ticks.
++        for (unsigned i = 0; i < s.last_drive_fault.size(); ++i) {
++            const auto& event = s.last_drive_fault[i];
++            auto& reported = drive_reported_events_[i];
++            if (!event.count || event.count == reported) continue;
++            const char* group = i < 8 ? "L" : i < 16 ? "R" : i < 18 ? "Head" : "Waist";
++            const unsigned joint = i < 16 ? i % 8 + 1 : i % 2 + 1;
++            char code[16] = "unavailable";
++            if (event.code_valid) std::snprintf(code, sizeof(code), "0x%04X", unsigned(event.code));
++            RCLCPP_WARN(this->get_logger(),
++                "Drive fault %s%u slot=%u sample=%llu sw=0x%04X manufacturer_error_code=%s events_since_log=%llu",
++                group, joint, i, static_cast<unsigned long long>(event.sample), unsigned(event.status), code,
++                static_cast<unsigned long long>(event.count - reported));
++            reported = event.count;
++        }
+         if(s.awaiting_hold_rx)return; // No new measurement to publish on this tick.
+         snowbot_ctl_msgs::msg::PositionObservation m;
+@@ -133,5 +149,5 @@
+         if(s.valid_mask==drive_maintenance::all_axes && m.pdo_age>=0 && m.pdo_age<=.02 && fault_mask!=drive_reported_fault_mask_){
+             drive_reported_fault_mask_=fault_mask;
+-            if(fault_mask)RCLCPP_WARN(this->get_logger(),"Drive faults (cached PDO): %s",EtherCAT_driveDiagnostics().c_str());
++            if(fault_mask)RCLCPP_WARN(this->get_logger(),"Drive faults (cached PDO): %s",EtherCAT_driveDiagnostics(s).c_str());
+         }
+     });

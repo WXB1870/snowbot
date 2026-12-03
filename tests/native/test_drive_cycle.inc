@@ -45,6 +45,12 @@ void check_csp_snapshot(){
  std::array<csp_rx_t,4> rx{};std::array<csp_tx_t,4> tx{};
  std::array<csp_rx_t*,20> csp_rx_{};std::array<csp_tx_t*,20> csp_tx_{};
  std::array<motor_tx_pdo_t*,20> m_tx_{};std::array<bool,20> is_csp_motor_{};
+ std::array<const uint8_t*,20> error_code_pdo_{};
+ uint32_t active_drive_faults_=0;
+ motor_tx_pdo_t pt{};
+ std::array<uint8_t,2> left_code{0x20,0x31},waist_code{0,0};
+ pt.statusword=0x218;m_tx_[0]=&pt;
+ error_code_pdo_[0]=left_code.data();error_code_pdo_[18]=waist_code.data();
  position_session::Observation observation_rt_;std::atomic<int> wkc_{67};int expectedWKC_=67;
  uint64_t timing_over_1ms_=0;
  position_session::Output session_packet;
@@ -63,18 +69,28 @@ void check_csp_snapshot(){
   const auto io_end=std::chrono::steady_clock::now();
   // @CSP_RECEIVE@
  };
+ tx[2].statusword=0x123f;tx[3].statusword=0x123f;
  collect();const auto first=observation_rt_;
+ assert(first.error_code_valid_mask==((1u<<18)|1u));
+ assert(first.last_drive_fault[0].code==0x3120 && first.last_drive_fault[0].status==0x218);
+ assert(first.last_drive_fault[18].code_valid && first.last_drive_fault[18].code==0);
+ assert(first.last_drive_fault[19].count==1 && !first.last_drive_fault[19].code_valid);
+ pt.statusword=0x231;left_code={0,0};
+ waist_code={0x00,0x73};
  assert(first.csp.command_mask==0xf0000&&first.csp.feedback_mask==0xf0000);
  assert(first.csp.send_attempt_ns>0&&first.csp.send_attempt_ns<=first.attempted_ns);
  assert(first.csp.target_position[2]==2147483645&&first.csp.target_position[2]!=rx[2].position);
  assert(first.csp.target_velocity[3]==-2147483644&&first.csp.target_torque[2]==-32768);
  assert(first.csp.controlword[2]==0x1f&&first.csp.mode_command[2]==8&&first.csp.mode_display[2]==9);
  assert(first.csp.actual_position[2]==tx[2].position&&first.csp.actual_velocity[2]==tx[2].velocity);
- assert(first.torque_raw[18]==32767&&first.status[18]==0x1237);
+ assert(first.torque_raw[18]==32767&&first.status[18]==0x123f);
  // Independent position/speed reference from the selected driver: a full
  // output-position turn is 262144 counts; a motor-speed turn/s is 65536.
  for(auto& value:tx){value.position=262144;value.velocity=65536;}
  collect();
+ assert(observation_rt_.last_drive_fault[0].sample==first.sample && observation_rt_.last_drive_fault[0].code==0x3120);
+ assert(observation_rt_.last_drive_fault[18].count==2 && observation_rt_.last_drive_fault[18].code==0x7300);
+ assert(observation_rt_.last_drive_fault[19].count==1);
  for(unsigned slot=16;slot<20;++slot){
   assert(std::abs(observation_rt_.position[slot]-6.283185307179586)<1e-5);
   double expected_speed=6.283185307179586;
@@ -89,7 +105,8 @@ void check_csp_snapshot(){
  const auto attempts=observation_rt_.attempt,successful_sample=observation_rt_.sample;
  // Bad WKC never validates stale incoming mode/encoder data, but still reports
  // the distinct outgoing attempt. No synthetic mode 8 or zero feedback.
- wkc_=66;tx[2].ModeOp=-1;collect();
+ wkc_=66;tx[2].ModeOp=-1;waist_code={0xff,0xff};collect();
+ assert(observation_rt_.error_code_valid_mask==0 && observation_rt_.last_drive_fault[18].code==0x7300);
  assert(observation_rt_.sample==successful_sample&&observation_rt_.attempt==attempts+1);
  assert(observation_rt_.csp.command_mask==0xf0000&&observation_rt_.csp.feedback_mask==0);
  assert(observation_rt_.valid_mask==0&&observation_rt_.csp.mode_display[2]==-1);
@@ -131,11 +148,18 @@ int main(){
  assert(pulses>0&&pulses<=10&&d.drive_reset_.state()==drive_maintenance::cleared);
  obs.csp.command_mask=obs.csp.feedback_mask=0xc0000;obs.csp.mode_command[2]=8;obs.csp.mode_display[2]=9;
  obs.csp.target_position[2]=123456;obs.csp.actual_position[2]=-765;
- d.observation_cache_.publish(obs);const auto report=d.driveDiagnostics();
+ obs.error_code_valid_mask=3;obs.error_code[1]=0x3120;
+ const auto report=d.driveDiagnostics(obs);
  assert(report.find("mode_command=8 mode_display=9")!=std::string::npos);
  assert(report.find("target_position_raw=123456")!=std::string::npos);
  assert(report.find("actual_position_raw=-765")!=std::string::npos);
- assert(report.find("manufacturer_error_code=unavailable_not_mapped")!=std::string::npos);
+ auto row=[&](unsigned slot){
+  const auto start=report.find(" slot="+std::to_string(slot)+" ");assert(start!=std::string::npos);
+  return report.substr(start,report.find('\n',start)-start);
+ };
+ assert(row(0).find("manufacturer_error_code=0x0")!=std::string::npos);
+ assert(row(1).find("manufacturer_error_code=0x3120")!=std::string::npos);
+ assert(row(2).find("manufacturer_error_code=unavailable")!=std::string::npos);
  for(const char* label:{"L1 slot=0","L8 slot=7","R1 slot=8","R8 slot=15","Head1 slot=16","Waist2 slot=19"})assert(report.find(label)!=std::string::npos);
 #if __has_include("position_waist_units.h") || __has_include("position_waist_feedback.h")
  // Exercise the actual legacy writer in memory as well as the owned-session writer.
