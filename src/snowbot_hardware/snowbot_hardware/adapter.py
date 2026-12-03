@@ -64,6 +64,10 @@ class SnowbotAdapter(ExecutionNode):
                     self.get_logger().warn('DEVICE_FAULT_LOG_ERROR:'+str(exc), throttle_duration_sec=1.)
                 else:
                     self.get_logger().warn('DEVICE_FAULT '+payload)
+                    if code == 'SNOWBOT_TARGET_REJECTED:INVALID_PREPARED_CURVE':
+                        self.get_logger().error('DEVICE_FAULT_SUMMARY 目标曲线校验失败'+
+                            '；code='+code+'；command='+command_id+
+                            '；完整诊断见上方 DEVICE_FAULT，停止结果见后续执行状态')
                     logged[state] = command_id
                     self._device_fault_commands = logged
         return super().event(state, code, task_id, command_id, observation_id)
