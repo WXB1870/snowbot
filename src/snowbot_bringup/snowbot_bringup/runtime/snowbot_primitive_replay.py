@@ -17,7 +17,7 @@ from snowbot_hardware.session import (
 )
 from snowbot_teleop.replay import (
     kinematic_digest, load_library, load_replay,
-    plan_from_current, plan_prepare, replay_collision_urdf, run_replay,
+    plan_from_current, plan_prepare, run_replay,
 )
 
 
@@ -41,11 +41,10 @@ def replay_collision_checker(robot, tool_config, manifest, library):
     import numpy as np
     from bindu_kinematics.tool_geometry import make_collision_checker
 
-    model = replay_collision_urdf(robot, manifest, library)
     recipe = dict(recipe, left_grip_in_tool_m=(np.linalg.inv(np.array(tool_config['left_to_tool']).reshape(4,4))
                   @ np.r_[recipe['grip_offset_m'], 1.])[:3].tolist())
     if not override:
-        return make_collision_checker(model, recipe, tool_present=True, validation_only=True)
+        return make_collision_checker(robot.display_urdf, recipe, tool_present=True, validation_only=True)
 
     # Inherit the site's active body pairs and grasp calibration. Only the mounted tool differs.
     import tempfile
@@ -56,7 +55,7 @@ def replay_collision_checker(robot, tool_config, manifest, library):
     with tempfile.TemporaryDirectory(prefix='snowbot-replay-tool-') as directory:
         selected = Path(directory)/'collision-pairs.json'
         selected.write_text(json.dumps(policy))
-        checker = make_collision_checker(model, dict(recipe, collision_pair_policy=str(selected)),
+        checker = make_collision_checker(robot.display_urdf, dict(recipe, collision_pair_policy=str(selected)),
                                          tool_present=True, validation_only=True)
         if not getattr(checker, 'collision_pairs', ()):
             raise ValueError('REPLAY_COLLISION_PAIR_POLICY_REQUIRED')

@@ -76,7 +76,7 @@ Thor 按分机流程构建上层后，将现场配方复制到 `artifacts/robot/
 | [vendor/snowbot](vendor/snowbot/) | 原始底层基线及来源清单 |
 | [tests](tests/) | 单元测试、原生检查与集成验证 |
 
-当前真机／仿真配方共用 `urdf/snowbot_control.urdf`，轻量显示使用 `snowbot_display.urdf`；D 型把手雪铲及左右握点见 [d_handle_snow_shovel.urdf](src/snowbot_description/urdf/d_handle_snow_shovel.urdf)。Isaac 物理后端需要独立的 GPU 与软件环境，轻量显示可用于日常仿真和实机。
+当前真机／仿真配方共用 `urdf/snowbot_control.urdf`。轻量显示、PICO 和回放的本体碰撞检查共用 [snowbot_display.urdf](src/snowbot_description/urdf/snowbot_display.urdf) 中现场验证过的 CAD 几何。D 型把手雪铲及左右握点见 [d_handle_snow_shovel.urdf](src/snowbot_description/urdf/d_handle_snow_shovel.urdf)。Isaac 物理后端需要独立的 GPU 与软件环境，轻量显示可用于日常仿真和实机。
 
 ## 开发与版本
 

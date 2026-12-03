@@ -24,18 +24,6 @@ def kinematic_digest(path):
     return hashlib.sha256(json.dumps(sorted(joints), separators=(',', ':')).encode()).hexdigest()
 
 
-def replay_collision_urdf(robot, manifest, library):
-    selected = manifest.get('collision_urdf')
-    if selected is None:
-        return robot.display_urdf
-    from bindu_contracts.resources import resource_file
-
-    model = resource_file(selected, owner=library)
-    if kinematic_digest(model) != manifest['kinematic_sha256']:
-        raise ValueError('REPLAY_COLLISION_KINEMATICS_MISMATCH')
-    return model
-
-
 @dataclass(frozen=True)
 class Replay:
     times: tuple
@@ -421,7 +409,7 @@ def plan_prepare(path, robot, measured, speed=1., *, reference=None):
     recipe = dict(tool['demo'])
     recipe['left_grip_in_tool_m'] = (np.linalg.inv(np.array(tool['left_to_tool']).reshape(4,4)) @
         np.r_[recipe['grip_offset_m'], 1.])[:3].tolist()
-    checker = make_collision_checker(replay_collision_urdf(robot, manifest, path), recipe, conservative_convex=True,
+    checker = make_collision_checker(robot.display_urdf, recipe, conservative_convex=True,
                                      tool_present=False, validation_only=True)
     # A rest-to-rest quintic shares one scalar progress across every joint.
     samples = []
