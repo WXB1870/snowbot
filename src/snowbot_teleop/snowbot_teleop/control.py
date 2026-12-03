@@ -14,7 +14,7 @@ FLIP_STAGES = ('flip_dump', 'flip_return')
 
 
 def temporary_capture_refusal(code, accepted_commands):
-    """Classify only; the coordinator must still prove cancellation and rest."""
+    """Classify only; the coordinator must still prove a safe handoff."""
     if type(accepted_commands) is not int or accepted_commands != 0:
         return False
     if code == 'SNOWBOT_HELD_REFERENCE_NOT_STATIONARY':
@@ -170,18 +170,24 @@ class PicoControl:
         self.armed = [False]*8
         self.a_since = None
 
-    def rest(self, now):
+    def feedback_fresh(self, now):
         f=self.feedback
-        return bool(f and f.healthy and f.stopped and 0 <= now-f.stamp <= self.feedback_max_age)
+        return bool(f and f.healthy and 0 <= now-f.stamp <= self.feedback_max_age)
+
+    def rest(self, now):
+        return self.feedback_fresh(now) and self.feedback.stopped
 
     def ready_to_recover(self, now):
         f=self.feedback
         return bool(f and f.healthy and f.recovery_ready and 0 <= now-f.stamp <= self.feedback_max_age)
 
+    def pause_ready(self, now):
+        return bool(self.dual_modes and self.feedback_fresh(now) and self.feedback.pause_confirmed)
+
     def prepare_checks(self, now):
         hands={f.side:f for f in self.frames or ()}
         return dict(**({} if self.guided_loading else dict(load_empty=self.load=='empty')),
-            feedback_fresh=bool(self.feedback and self.feedback.healthy and 0<=now-self.feedback.stamp<=self.feedback_max_age),
+            feedback_fresh=self.feedback_fresh(now),
             motion_stopped=bool(self.feedback and self.feedback.stopped),
             input_fresh=bool(self.frames and 0<=now-self.stamp<=self.max_age),
             left_squeeze_released=bool('left' in hands and hands['left'].grip<self.settings['grip_release_threshold']),
@@ -253,11 +259,11 @@ class PicoControl:
 
     def update_feedback(self, feedback, now):
         self.feedback=feedback
-        if self.guided_loading and self.phase == 'loading' and feedback.healthy and 0 <= now-feedback.stamp <= self.feedback_max_age:
+        if not self.feedback_fresh(now):
+            if self.source and self.phase!='checking': self.lock(feedback.fault or 'PICO_FEEDBACK_UNAVAILABLE',now)
+        elif self.guided_loading and self.phase == 'loading':
             for i, mode in enumerate(feedback.modes):
                 if mode == 'open': self.loading_opened[i] = True
-        if not feedback.healthy or not 0 <= now-feedback.stamp <= self.feedback_max_age:
-            if self.source and self.phase!='checking': self.lock(feedback.fault or 'PICO_FEEDBACK_UNAVAILABLE',now)
         elif (self.phase=='checking' and feedback.stopped and self.frames and
               0 <= now-self.stamp <= self.max_age):
             self.phase,self.reason='standby','READY_FOR_OPERATOR'
@@ -265,7 +271,7 @@ class PicoControl:
     def tick(self, now):
         if self.phase!='checking' and self.source and not 0 <= now-self.stamp <= self.max_age:
             if (self.guided_loading and self.phase in ('standby','tool_standby','flip_wait','load_check') and
-                    not self.pending and self.rest(now)):
+                    not self.pending and (self.pause_ready(now) or self.rest(now))):
                 # There is no active command to cancel. Require a new released
                 # input baseline, while keeping the operator's workflow step.
                 self.idle_input_lost = True
@@ -296,13 +302,13 @@ class PicoControl:
                 or self.expired_pair(pair, now)):
             return
         idle_reconnect = (self.phase == 'standby' and not self.pending
-                          and not self.fault_active and self.rest(now)
+                          and not self.fault_active and (self.pause_ready(now) or self.rest(now))
                           and left.source_id == right.source_id != self.source)
         acquiring = self.source is None and self.phase == 'checking'
         if (acquiring or idle_reconnect) and any(not f.valid for f in pair):
             if not idle_reconnect or not any(f.stop for f in pair):
                 return  # Wait for tracking before adopting the new input.
-        if (self.phase in ('standby','tool_standby') and not self.pending and self.rest(now)
+        if (self.phase in ('standby','tool_standby') and not self.pending and (self.pause_ready(now) or self.rest(now))
                 and left.source_id==right.source_id==self.source and left.seq==right.seq
                 and any(not f.valid for f in pair) and self.frames
                 and all(not f.stop and not f.buttons and not f.init
@@ -368,6 +374,7 @@ class PicoControl:
         self.clutch_counts=clutch
         self.seq,self.stamp,self.frames=left.seq,max(f.stamp for f in pair),pair
         self.idle_input_lost = False
+        grip_released=[f.grip<self.settings['grip_release_threshold'] for f in pair]
         states=[];counts=[]
         for side,f in enumerate(pair):
             physical=[bool(f.buttons & (1<<i)) for i in range(3)]
@@ -375,7 +382,7 @@ class PicoControl:
             trigger_held = f.button_edges[6] > f.button_edges[7]
             states.extend(physical + [trigger_held])
             counts.extend(f.button_edges)
-            if f.grip<self.settings['grip_release_threshold']:self.squeeze_released[side]=True
+            if grip_released[side]:self.squeeze_released[side]=True
         if self.previous is None:
             self.previous=tuple(counts)
             for i,held in enumerate(states):
@@ -395,9 +402,9 @@ class PicoControl:
         if left.stop or right.stop or states[1] or delta[2]:
             self.lock('PICO_Y_STOP',now);return
         squeeze=all(f.grip>self.settings['grip_press_threshold'] for f in pair)
-        release=any(f.grip<self.settings['grip_release_threshold'] for f in pair)
+        both_released=all(grip_released)
         independent=self.dual_modes and self.teleop_mode=='independent_arms'
-        follow_release=(all(f.grip<self.settings['grip_release_threshold'] for f in pair) if independent else release or any(clutch_changed))
+        follow_release=both_released if independent else any(grip_released) or any(clutch_changed)
         if self.collision_return_candidate():
             # A is the only motion request while a self-collision is latched.
             return_held=(states[4] and sum(states)==1 and not releases[4] and not any(clutch_changed) and
@@ -415,17 +422,15 @@ class PicoControl:
             self.a_since=None;self.prepare_blocked=True;self.reason='PREPARE_RELEASED'
             return
         mode_stop=self.dual_modes and presses[5]
-        early_flip=(self.early_flip_prepare and self.flip_enabled and not self.fault_active and
-                    not independent and self.flip_step==0 and
-                    self.stamp>self.changed_at and
-                    presses[0] and not mode_stop and not any(clutch_changed) and
-                    not any(states[i] for i in (3,4,5,7)) and
-                    all(f.grip<self.settings['grip_release_threshold'] for f in pair))
+        flip_pressed=(self.flip_enabled and not independent and presses[0] and
+                      not any(states[i] for i in (3,4,5,7)))
+        early_flip=(flip_pressed and both_released and self.early_flip_prepare and self.flip_step==0 and
+                    self.stamp>self.changed_at and not (self.fault_active or mode_stop or any(clutch_changed)))
         if self.phase in ('following','engaging','switching') and (follow_release or mode_stop):
             # A simultaneous release must not erase the operator's B request.
             # It still stops only; switching requires another released press.
             self.phase,self.reason='tool_standby',('MODE_SWITCH_REQUIRES_STOP' if mode_stop else 'SQUEEZE_RELEASED')
-            self.squeeze_released=[f.grip<self.settings['grip_release_threshold'] or changed for f,changed in zip(pair,clutch_changed)]
+            self.squeeze_released=[released or changed for released,changed in zip(grip_released,clutch_changed)]
             self.emit('stop')
             if not early_flip:return
         collision_return=(self.pending and self.pending.operation=='prepare' and
@@ -518,7 +523,7 @@ class PicoControl:
                 self.reason='TRIGGERS_CONTROL_INDIVIDUAL_GRIPPERS'
             return
         if self.phase=='load_check':
-            if self.guided_loading and presses[0] and self.rest(now):
+            if self.guided_loading and presses[0] and self.feedback_fresh(now):
                 self.loading_goal='empty' if self.loading_goal=='held' else 'held'
                 self.reason='CONFIRM_SUPPORT_THEN_B'
                 return
@@ -591,14 +596,14 @@ class PicoControl:
                 self.phase='switching';self.emit('switch_grasp',desired)
             return
         if self.phase in ('standby','tool_standby','flip_wait'):
-            if self.flip_enabled and not independent and presses[0] and not any(states[index] for index in (3,4,5,7)):
-                if (early_flip or self.rest(now)) and all(frame.grip<self.settings['grip_release_threshold'] for frame in pair):
+            if flip_pressed:
+                if (early_flip or self.rest(now)) and both_released:
                     self.phase,self.reason='flipping',('FLIP_WAIT_HOLD' if early_flip else FLIP_STAGES[self.flip_step].upper())
                     self.emit(FLIP_STAGES[self.flip_step])
                 return
             if self.dual_modes:
                 if presses[5]:
-                    if not self.rest(now) or not all(f.grip<self.settings['grip_release_threshold'] for f in pair):
+                    if not both_released or not (self.pause_ready(now) or self.rest(now)):
                         self.reason='MODE_SWITCH_REQUIRES_STOP'
                     else:
                         target='bimanual_tool' if independent else 'independent_arms'
@@ -609,12 +614,14 @@ class PicoControl:
                 if self.a_since is None:self.a_since=now
                 if now-self.a_since>=self.prepare_hold:
                     self.prepare_blocked=True
+                    checks=self.prepare_checks(now)
+                    accepted=all(checks.values())
                     self.last_prepare_check=dict(stamp=now,source_id=self.source,seq=self.seq,
-                        load_state=self.load,load_source=self.load_source,checks=self.prepare_checks(now),
+                        load_state=self.load,load_source=self.load_source,checks=checks,
                         held_s=now-self.a_since,required_hold_s=self.prepare_hold,
-                        accepted=(self.guided_loading or self.load=='empty') and self.rest(now) and all(f.grip<self.settings['grip_release_threshold'] for f in pair),
+                        accepted=accepted,
                         squeeze=[f.grip for f in pair],feedback_stamp=self.feedback.stamp if self.feedback else None)
-                    if (self.guided_loading or self.load=='empty') and self.rest(now) and all(f.grip<self.settings['grip_release_threshold'] for f in pair):
+                    if accepted:
                         self.phase='preparing';self.emit('prepare')
                     else:self.reason=('PREPARE_REQUIRES_STOP_AND_RELEASED_SQUEEZE' if self.guided_loading else
                                       'PREPARE_REQUIRES_EMPTY_AND_RELEASED_SQUEEZE')
@@ -628,7 +635,8 @@ class PicoControl:
             engage=(any(f.grip>self.settings['grip_press_threshold'] and armed for f,armed in zip(pair,self.squeeze_released)) if independent
                     else squeeze and all(self.squeeze_released))
             if self.dual_modes and (states[4] or states[5]):return
-            if (self.guided_loading or self.phase=='tool_standby') and engage and self.rest(now):
+            if ((self.guided_loading or self.phase=='tool_standby') and engage and
+                    (self.pause_ready(now) or self.rest(now))):
                 if not independent:self.squeeze_released=[False,False]
                 if not self.independent_grippers and not self.continuous_axial and not independent and states[0]!=self.virtual:
                     if self.guided_loading and self.armed[0]:
@@ -701,8 +709,9 @@ class PicoControl:
             capture_failure=(stopped_failure and operation=='follow' and not self.fault_active and
                              reason.startswith('RuntimeError:') and
                              temporary_capture_refusal(reason[len('RuntimeError:'):], 0))
-            retry=(((rejected or arrival_failure) and self.guided_loading or capture_failure) and self.rest(now) and
-                   self.frames and 0<=now-self.stamp<=self.max_age)
+            ready_to_retry=(capture_failure and self.pause_ready(now) or
+                ((rejected or arrival_failure) and self.guided_loading or capture_failure) and self.rest(now))
+            retry=ready_to_retry and self.frames and 0<=now-self.stamp<=self.max_age
             if not retry:
                 self.ground_recovery_since=None;self.armed[0]=False
                 self.record_fault(reason or 'PICO_OPERATION_FAILED', now,

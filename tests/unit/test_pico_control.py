@@ -309,7 +309,8 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(failure_point=failure_point):
                 rig=Rig(guided=True,dual=True)
                 rig.core.teleop_mode='bimanual_tool';rig.core.flip_enabled=True
-                node=self.production('perform','plan_compact_flip')
+                node=self.production('perform','plan_compact_flip','local_compact_flip')
+                node.compute_command=None
                 node.control=rig.core;node.now=lambda:rig.now;node.feedback=lambda:rig.core.feedback
                 node.current=Mock();node.event=Mock();node.move=AsyncMock()
                 node.handoff_complete=True;node.simulation=True;node.execution_mode='position'
@@ -648,6 +649,79 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError,'^PICO_FEEDBACK_STALE$'):node.reading()
         node.state.stop_failures=['vendor_hold']
         with self.assertRaisesRegex(RuntimeError,'PICO_STOP_UNCONFIRMED'):node.reading()
+
+    async def test_same_mode_regrip_uses_fresh_pause_without_measured_rest(self):
+        from types import SimpleNamespace as S
+        from unittest.mock import AsyncMock, Mock, patch
+
+        for mode,acknowledged,expected in (
+                ('independent_arms',True,True), ('independent_arms',False,False),
+                ('bimanual_tool',True,True), ('bimanual_tool',False,False)):
+            with self.subTest(mode=mode,acknowledged=acknowledged):
+                rig=Rig(guided=True,dual=True)
+                rig.core.phase='tool_standby'
+                rig.core.reason='SQUEEZE_RELEASED'
+                rig.core.teleop_mode=mode
+                rig.stopped=False
+                rig.grips=[1.,0.] if mode=='independent_arms' else [1.,1.]
+                update=rig.core.update_feedback
+                with patch.object(rig.core,'update_feedback',side_effect=lambda f,now:
+                        update(replace(f,pause_confirmed=acknowledged),now)):
+                    intents=rig.step()
+                if not expected:
+                    self.assertEqual(intents,[])
+                    continue
+                intent,=intents
+                self.assertEqual(intent.operation,'follow')
+                node=self.production('perform')
+                node.control=rig.core
+                node.position_contract=True
+                node.simulation=False
+                node.mode=S(mode=mode,phase='READY')
+                node.state=S(state='CANCELED',code='PAUSE_CONFIRMED')
+                node.confirmed_stop=dict(instance_id='execution',epoch=4,requested=rig.now-.02)
+                node.cancel_tool=AsyncMock()
+                node.confirm_tool=AsyncMock()
+                node.select_tool_mode=AsyncMock()
+                node.follow=AsyncMock()
+                node.current=Mock()
+                node.event=Mock()
+                node.now=lambda:rig.now
+                node.feedback=lambda:rig.core.feedback
+                await node.perform(intent)
+                node.confirm_tool.assert_awaited_once_with(intent,mode)
+                node.follow.assert_awaited_once_with(intent,confirmed_pause=node.confirmed_stop)
+                self.assertEqual(rig.core.phase,'following')
+
+    async def test_independent_regrip_still_rejects_changed_pause_owner(self):
+        from types import SimpleNamespace as S
+        from unittest.mock import Mock
+        node=self.production('follow')
+        node.confirmed_stop=dict(instance_id='execution',epoch=4,requested=1.)
+        node.stop_request=None
+        node.current=Mock()
+        node.feedback=Mock()
+        state=S(instance_id='execution',lease_epoch=5,state='CANCELED',code='PAUSE_CONFIRMED',
+                lease_active=False,reference=S(name=[]),feedback_stamp=S(sec=1,nanosec=10))
+        node.reading=lambda:(state,{})
+        node.tools=S(send_goal_async=Mock())
+        with self.assertRaisesRegex(RuntimeError,'PICO_EXECUTION_AUTHORITY_CHANGED'):
+            await node.follow(object(),confirmed_pause=node.confirmed_stop)
+        node.feedback.assert_not_called()
+        node.tools.send_goal_async.assert_not_called()
+
+    def test_independent_no_grant_after_pause_does_not_latch_residual_speed(self):
+        code='RuntimeError:BIMANUAL_LEASE_NOT_ACQUIRED:'+json.dumps(dict(
+            reason='FEEDBACK_NOT_STATIONARY',instance_id='execution',profile_hash='profile',epoch=4))
+        for confirmed in (True,False):
+            with self.subTest(confirmed=confirmed):
+                rig=Rig(guided=True,dual=True)
+                rig.core.phase='engaging'
+                intent=rig.core.emit('follow')
+                rig.core.update_feedback(PicoFeedback(rig.now,False,pause_confirmed=confirmed),rig.now)
+                rig.core.complete(intent.token,False,code,rig.now,stopped_failure=True)
+                self.assertEqual(rig.core.phase,'standby' if confirmed else 'locked')
+                self.assertEqual(rig.core.fault_active,not confirmed)
 
     async def test_capture_not_ready_returns_to_standby_only_after_confirmed_stop(self):
         from types import SimpleNamespace as S
@@ -2146,6 +2220,20 @@ class DualModeTests(unittest.TestCase):
         self.assertEqual(r.core.phase,'standby');self.assertIsNone(r.core.pending)
         r.step();r.click(1,1);r.complete()
         self.assertEqual(r.core.teleop_mode,'independent_arms')
+
+    def test_b_submits_mode_request_after_pause_while_arms_settle(self):
+        from unittest.mock import patch
+        for acknowledged in (True,False):
+            with self.subTest(acknowledged=acknowledged):
+                r=Rig(guided=True,dual=True)
+                r.stopped=False
+                update=r.core.update_feedback
+                with patch.object(r.core,'update_feedback',side_effect=lambda f,now:
+                        update(replace(f,pause_confirmed=acknowledged),now)):
+                    intents=r.click(1,1)
+                self.assertEqual([intent.operation for intent in intents],
+                                 ['select_mode'] if acknowledged else [])
+                self.assertEqual(r.core.teleop_mode,'independent_arms')
 
     def test_rejected_tool_mode_keeps_normal_mode_and_specific_reason(self):
         r=Rig(guided=True,dual=True);r.click(1,1)

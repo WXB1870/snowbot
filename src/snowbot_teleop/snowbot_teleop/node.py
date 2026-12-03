@@ -184,6 +184,9 @@ class PicoNode(RuntimeNode):
         self.flip_pool=None
         self.flip_prewarm_requested=False
         self.flip_prewarm_future=None
+        self.flip_stream=None
+        from .compute import configured_command
+        self.compute_command=configured_command(self.simulation)
         self.flip_identity=None
         if (self.position_contract and not self.unheld_test and
                 self.tool_cfg.get('grasp_reference_source')=='measured_axial' and
@@ -203,7 +206,7 @@ class PicoNode(RuntimeNode):
         validation_cfg['prepare_limit_recovery_max_rad']=self.prepare_limit_max
         validation_cfg['prepare_reference_max_offset_rad']=self.prepare_position_tolerance
         self.validation_cfg=validation_cfg
-        self.validator=BimanualWorker(validation_cfg,self.profile,preload_path_checks=True)
+        self.validator=self.make_validator()
         self.validation_result=None
         self.prepare_recovery=None
         self.prepare_limit_reference=None
@@ -780,6 +783,52 @@ class PicoNode(RuntimeNode):
             self.event('GROUND_RECOVERY_STEP_COMPLETE',json.dumps(status))
         finally:self.ground_recovery_plan=None
 
+    def make_validator(self, grasp_checkpoint=None):
+        options=dict(preload_path_checks=True, grasp_checkpoint=grasp_checkpoint)
+        if self.compute_command:
+            from .compute import RemoteBimanualWorker
+            return RemoteBimanualWorker(self.compute_command, self.validation_cfg, self.profile, **options)
+        return BimanualWorker(self.validation_cfg,self.profile,**options)
+
+    async def remote_compact_flip(self, intent, feedback):
+        from queue import Empty
+        from .compute import flip_stream
+
+        if self.flip_stream is None:
+            self.flip_stream=flip_stream(self.compute_command,self.tool_cfg,self.profile,self.flip_settings,self.names)
+            ready=False
+        else:
+            ready=True
+        stream=self.flip_stream
+        deadline=time.monotonic()+parameters_for(self,'pico')['validation_worker_timeout_s']
+        try:
+            if ready:
+                stream.requests.put_nowait((intent.token,feedback))
+            while True:
+                self.current(intent)
+                if time.monotonic()>=deadline:
+                    raise RuntimeError('FLIP_PLANNER_TIMEOUT')
+                try:
+                    kind,token,value=stream.results.get_nowait()
+                except Empty:
+                    await self.pause()
+                    continue
+                if kind=='fatal':
+                    raise RuntimeError('FLIP_PLANNER_REMOTE:'+value)
+                if kind=='ready':
+                    stream.requests.put_nowait((intent.token,feedback))
+                    continue
+                if token!=intent.token:
+                    raise RuntimeError('FLIP_PLANNER_REMOTE_TOKEN')
+                if kind=='error':
+                    raise RuntimeError(value)
+                return value
+        except BaseException:
+            # A second press always starts a new stream after cancellation or failure.
+            self.flip_stream=None
+            stream.close()
+            raise
+
     def flip_planner(self):
         from concurrent.futures import ProcessPoolExecutor
         from multiprocessing import get_context
@@ -807,10 +856,9 @@ class PicoNode(RuntimeNode):
             except (OSError, RuntimeError) as exc:
                 self.get_logger().warning('Flip planner prewarm could not start: '+str(exc))
 
-    async def plan_compact_flip(self,intent,feedback):
+    async def local_compact_flip(self,intent,feedback):
         from concurrent.futures.process import BrokenProcessPool
         from snowbot_teleop.compact_flip import plan_flip
-        from snowbot_teleop.replay import Replay
 
         pool=self.flip_planner()
         future=None
@@ -821,7 +869,7 @@ class PicoNode(RuntimeNode):
                 self.current(intent)
                 if time.monotonic()>=deadline:raise RuntimeError('FLIP_PLANNER_TIMEOUT')
                 await self.pause()
-            result=future.result()
+            return future.result()
         except BrokenProcessPool:
             # Rebuild lazily on a new X press after the operator sees the rejection.
             self.flip_pool=None
@@ -829,7 +877,11 @@ class PicoNode(RuntimeNode):
             raise
         finally:
             if future is not None and not future.done():future.cancel()
-        times,points=result
+
+    async def plan_compact_flip(self,intent,feedback):
+        from snowbot_teleop.replay import Replay
+        compute = self.remote_compact_flip if self.compute_command else self.local_compact_flip
+        times,points=await compute(intent,feedback)
         flip=Replay(tuple(times),tuple(map(tuple,points)),self.names,'g099-curved','',1.)
         returned=Replay(tuple(flip.duration-t for t in reversed(flip.times)),
                         flip.points[::-1],self.names,flip.tool_id,'',1.)
@@ -1131,8 +1183,10 @@ class PicoNode(RuntimeNode):
         self.prepare_limit_start=None
         if targets is None and self.prepare_positions is None:
             raise RuntimeError('PICO_PREPARE_PRESET_REQUIRED')
-        if not joints_at_rest(s.joints,self.names,parameters_for(self,'execution')['prepare_start_velocity_tolerance_rad_s'] if self.position_contract else 1e-6):raise RuntimeError('PREPARE_REQUIRES_STATIONARY_START')
         gripper_move=targets is not None
+        if (gripper_move or not self.position_contract) and not joints_at_rest(
+                s.joints,self.names,parameters_for(self,'execution')['prepare_start_velocity_tolerance_rad_s'] if self.position_contract else 1e-6):
+            raise RuntimeError('PREPARE_REQUIRES_STATIONARY_START')
         start_tolerance=prepare_start_tolerance(self.profile,self.cfg)
         target=targets if gripper_move else {n:self.prepare_positions[n]
                 for g in self.tool_cfg['resource_groups'] for n in self.profile.groups[g]}
@@ -1215,7 +1269,6 @@ class PicoNode(RuntimeNode):
     async def confirm_tool(self,intent,mode='bimanual_tool'):
         f=self.feedback()
         if not f.healthy:raise RuntimeError('PICO_FEEDBACK_UNAVAILABLE')
-        if not f.stopped:raise RuntimeError('PICO_MODE_REQUIRES_STOPPED')
         if mode=='bimanual_tool' and self.position_contract and self.operator_grasp:
             self.operator_grasp_positions={}
             self.control.virtual=False
@@ -1285,10 +1338,16 @@ class PicoNode(RuntimeNode):
             if time.monotonic()>end:raise RuntimeError('PICO_MODE_FEEDBACK_TIMEOUT')
             await self.pause()
 
-    async def follow(self,intent):
+    async def follow(self,intent,*,confirmed_pause=None):
         self.current(intent)
-        if not self.feedback().stopped:raise RuntimeError('PICO_MOTION_REQUIRES_STOP')
         state,_=self.reading()
+        if confirmed_pause is None:
+            if not self.feedback().stopped:raise RuntimeError('PICO_MOTION_REQUIRES_STOP')
+        elif (self.confirmed_stop is not confirmed_pause or self.stop_request is not None or
+              state.state!='CANCELED' or state.code!='PAUSE_CONFIRMED' or state.reference.name or
+              seconds(state.feedback_stamp)<=confirmed_pause['requested'] or
+              (state.instance_id,state.lease_epoch)!=(confirmed_pause['instance_id'],confirmed_pause['epoch'])):
+            raise RuntimeError('PICO_EXECUTION_AUTHORITY_CHANGED')
         if state.lease_active:raise RuntimeError('PICO_EXECUTION_AUTHORITY_CHANGED')
         context=dict(instance_id=state.instance_id,epoch=state.lease_epoch+1,
                      token=intent.token,canceling=False,future=None)
@@ -1409,8 +1468,7 @@ class PicoNode(RuntimeNode):
         if not reply.ok:raise RuntimeError(reply.code)
         if self.validator.failure:
             self.validator.close()
-            self.validator=BimanualWorker(self.validation_cfg,self.profile,preload_path_checks=True,
-                                         grasp_checkpoint=self.validator.grasp_checkpoint)
+            self.validator=self.make_validator(grasp_checkpoint=self.validator.grasp_checkpoint)
             self.validation_result=None
             self.ground_recovery_plan=None
             while not self.validator.ready:
@@ -1558,16 +1616,22 @@ class PicoNode(RuntimeNode):
                 await self.validate_prepare(intent,target)
                 await self.move(intent,target,self.cfg['gripper_duration'],fit_duration=True)
             elif intent.operation=='follow':
+                confirmed_pause=None
                 if self.position_contract:
+                    feedback=self.feedback()
                     self.event('PICO_ENGAGE_CHECK',json.dumps(dict(token=intent.token,
                         source_id=self.control.source,seq=self.control.seq,load_state=self.control.load,
-                        feedback_stamp=self.feedback().stamp,requested_mode=self.control.teleop_mode,
+                        feedback_stamp=feedback.stamp,requested_mode=self.control.teleop_mode,
                         mode=self.mode.mode if self.mode else None)))
+                    if (self.mode and self.mode.phase=='READY' and
+                            self.mode.mode==self.control.teleop_mode and self.state and
+                            self.state.state=='CANCELED' and self.state.code=='PAUSE_CONFIRMED'):
+                        confirmed_pause=self.confirmed_stop
                     await self.confirm_tool(intent,self.control.teleop_mode)
                     self.current(intent)
                 await self.select_tool_mode(intent)
                 read_only=False
-                await self.follow(intent)
+                await self.follow(intent,confirmed_pause=confirmed_pause)
             elif intent.operation not in ('stop','recover'):raise RuntimeError('PICO_OPERATION_UNSUPPORTED')
             ok=True
         except Superseded:
@@ -1632,7 +1696,8 @@ class PicoNode(RuntimeNode):
         except RuntimeError as exc:
             if self.control.pending and self.control.pending.operation in ('prepare','ground_recovery'):self.control.lock(str(exc),self.now())
         feedback=self.feedback()
-        self.poll_flip_prewarm(feedback.healthy)
+        if not self.compute_command:
+            self.poll_flip_prewarm(feedback.healthy)
         if self.state and not self.state.lease_active and feedback.healthy and feedback.stopped:
             self.handoff_complete=True
         self.control.update_feedback(feedback,self.now());self.control.tick(self.now())
@@ -1689,10 +1754,11 @@ class PicoNode(RuntimeNode):
                     self.control.simulation_fixture(prepared,self.now())
                 except RuntimeError:
                     pass
+            feedback=self.feedback()
             view=dict(self.control.snapshot(self.now()),run_id=self.run_id,profile_hash=self.profile.digest,vr_source_id=self.control.source,
                 source_id=(self.control.source+':'+self.instance_id) if self.control.source else None,
                 schema=1,device_backend=self.backend,coordinator_id=self.instance_id,stamp=self.now(),simulated=self.simulation,runtime_mode=self.runtime_mode,
-                handoff_complete=self.handoff_complete,gripper_modes=list(self.feedback().modes),tool_phase=self.tool_phase,recording=self.recording,recording_enabled=self.recording_enabled,
+                handoff_complete=self.handoff_complete,gripper_modes=list(feedback.modes),tool_phase=self.tool_phase,recording=self.recording,recording_enabled=self.recording_enabled,
                 motion_limit=self.motion_limit if self.control.phase=='following' and 0<=self.now()-self.motion_limit_stamp<=.25 else None,
                 physical_gripper_confirmed=None,actuator_feedback='joint_position',
                 capabilities=dict(prepare=self.prepare_positions is not None,
@@ -1705,7 +1771,6 @@ class PicoNode(RuntimeNode):
                 direction_reference=getattr(self,'tool_cfg',{}).get('direction_reference','fixed'),
                 execution_state=self.state.state if self.state is not None else 'unavailable',
                 feedback_age_s=self.now()-seconds(self.state.feedback_stamp) if self.state is not None else None)
-            feedback=self.feedback()
             view.update(motion_stopped=feedback.healthy and feedback.stopped,
                 tool_ground_policy=self.tool_cfg['demo']['acceptance'].get('ground_policy','required'),
                 tool_variant='short_rod' if self.simulation_demo else 'shovel',
@@ -1767,6 +1832,7 @@ class PicoNode(RuntimeNode):
             self.base.close()
         self.validator.close()
         if self.flip_pool is not None:self.flip_pool.shutdown(wait=False,cancel_futures=True)
+        if self.flip_stream is not None:self.flip_stream.close()
         return super().destroy_node()
 
 

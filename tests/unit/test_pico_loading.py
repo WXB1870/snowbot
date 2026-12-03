@@ -244,7 +244,8 @@ class DirectGripperTests(unittest.TestCase):
             with self.subTest(cause=cause):
                 r=self.closing_with_a();old=r.core.pending.token
                 if cause=='timeout':
-                    r.now+=.3;r.core.update_feedback(PicoFeedback(r.now,False,r.modes),r.now)
+                    r.now+=r.core.max_age+.01
+                    r.core.update_feedback(PicoFeedback(r.now,False,r.modes),r.now)
                     r.core.tick(r.now);r.core.drain()
                 elif cause=='Y':r.buttons[0]=2;r.step()
                 else:r.grips=[1.,0.];r.step()
@@ -397,7 +398,8 @@ class GuidedLoadingTests(unittest.TestCase):
 
     def test_idle_gap_keeps_step_and_held_key_cannot_acknowledge_support(self):
         r=Rig(guided=True);r.core.loading_check(r.now)
-        r.now+=.4;r.core.update_feedback(PicoFeedback(r.now,True),r.now);r.core.tick(r.now)
+        r.now+=r.core.max_age+.01
+        r.core.update_feedback(PicoFeedback(r.now,True),r.now);r.core.tick(r.now)
         self.assertEqual(r.core.phase,'load_check');self.assertEqual(r.core.drain(),[])
         self.assertTrue(r.core.idle_input_lost)
         r.buttons[1]=2;r.step();r.step()
@@ -408,7 +410,8 @@ class GuidedLoadingTests(unittest.TestCase):
     def test_active_loss_still_locks_and_interrupted_loading_becomes_unknown(self):
         for phase in ('preparing','following','loading'):
             r=Rig(guided=True);r.core.phase=phase
-            r.now+=.26;r.core.update_feedback(PicoFeedback(r.now,True),r.now);r.core.tick(r.now)
+            r.now+=r.core.max_age+.01
+            r.core.update_feedback(PicoFeedback(r.now,True),r.now);r.core.tick(r.now)
             self.assertEqual(r.core.phase,'locked')
             self.assertEqual(r.core.drain()[-1].operation,'stop')
             if phase=='loading':self.assertEqual(r.core.load,'unknown')
@@ -445,15 +448,24 @@ class SimulationDemoTests(unittest.TestCase):
         self.assertEqual(r.core.drain(),[])
 
     def test_initial_tracking_acquisition_stays_checking_but_active_loss_stops(self):
-        r=Rig()
+        r=Rig(guided=True)
         left,right=r.core.frames
         core=PicoControl()
         core.ingest(replace(left,valid=False,pose=()),replace(right,valid=False,pose=()),r.now)
         self.assertEqual(core.phase,'checking')
         self.assertEqual(core.drain(),[])
-        r.core.ingest(replace(left,valid=False,pose=()),right,r.now)
+
+        r.grips=[1.,1.]
+        self.assertEqual([effect.operation for effect in r.step()],['follow'])
+        r.complete()
+        self.assertEqual(r.core.phase,'following')
+        left,right=r.core.frames
+        seq,now=r.seq+1,r.now+.02
+        r.core.ingest(replace(left,seq=seq,stamp=now,valid=False,pose=()),
+                      replace(right,seq=seq,stamp=now),now)
         self.assertEqual(r.core.phase,'locked')
-        self.assertEqual(r.core.drain()[-1].operation,'stop')
+        self.assertEqual(r.core.reason,'PICO_POSE_INVALID')
+        self.assertEqual([effect.operation for effect in r.core.drain()],['stop'])
 
     def test_real_pico_near_rotation_remains_rigid_after_zero_motion_mapping(self):
         from bindu_teleoperation.vr.mapping import pose_matrix,robot_pose,relative_target
@@ -500,7 +512,7 @@ class SimulationDemoTests(unittest.TestCase):
 
     def test_stale_snapshot_never_advertises_old_buttons(self):
         r=self.fixture()
-        view=r.core.snapshot(r.now+1.)
+        view=r.core.snapshot(r.now+r.core.max_age+.01)
         self.assertFalse(view['input_fresh'])
         for value in view['controller_states'].values():
             self.assertIsNone(value['buttons'])

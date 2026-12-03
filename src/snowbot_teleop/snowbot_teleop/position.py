@@ -352,7 +352,8 @@ class PositionOperations:
         """Accept a completed close or its confirmed hold; neither proves grip."""
         n = self.node
         n.current(intent)
-        if not n.feedback().healthy or not n.feedback().stopped:
+        feedback = n.feedback()
+        if not (feedback.healthy and feedback.stopped):
             raise RuntimeError('PICO_AUTO_CLOSE_REQUIRES_STOPPED')
         tolerance = target_position_tolerance(self.config, direct=True)
         def closed():

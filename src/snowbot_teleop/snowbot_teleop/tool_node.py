@@ -25,6 +25,13 @@ def load_tool(node, config):
 
 
 class SnowbotToolNode(BimanualToolNode):
+    def worker_factory(self, *args, **kwargs):
+        from .compute import configured_command, RemoteBimanualWorker
+        command = configured_command(self.simulation)
+        if command:
+            return RemoteBimanualWorker(command, *args, **kwargs)
+        return super().worker_factory(*args, **kwargs)
+
     def __init__(self):
         super().__init__(gripper_config_loader=lambda config,profile: load_grippers(config,profile,self.runtime_mode),
                          tool_config_loader=load_tool)
@@ -122,6 +129,7 @@ class SnowbotToolNode(BimanualToolNode):
                 goal.publish_feedback(self.contact_feedback(session, accepted))
                 self.event('SHOVEL_HARD_CONTACT', json.dumps(dict(
                     force_n=guard.trip_load, sample=self.contact_health.sample,
+                    push_direction_in_base=guard.force_direction.tolist(),
                     retract_m=RETRACT_DISTANCE_M)), goal.request.task_id)
             view = self.contact_pico
             if (not isinstance(view, dict) or view.get('coordinator_id') != goal.request.task_id[5:] or
@@ -129,7 +137,6 @@ class SnowbotToolNode(BimanualToolNode):
                     not 0 <= self.now()-view.get('stamp', 0.) <= self.cfg['feedback_max_age']):
                 raise RuntimeError('SHOVEL_HARD_CONTACT_BASE_STATE_UNAVAILABLE')
             base = view.get('base')
-                    push_direction_in_base=guard.force_direction.tolist(),
             if base and base['writable'] and base['stop_confirmed'] is not True:
                 raise RuntimeError('SHOVEL_HARD_CONTACT_BASE_MOVING_OR_UNCONFIRMED')
             if not protective_accepted and now-guard.trip_at >= guard.takeover_s:
