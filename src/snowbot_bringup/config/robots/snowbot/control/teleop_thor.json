@@ -1,0 +1,93 @@
+{
+  "initial_teleop_mode": "independent_arms",
+  "head_control": true,
+  "mapping": "pico_snowbot_v1",
+  "pose_jump_rotation_rad": 1.2,
+  "pose_jump_translation_m": 0.35,
+  "schema_version": 2,
+  "compact_flip": "package://snowbot_bringup/config/robots/snowbot/control/compact_flip.json",
+  "modes": {
+    "real": {
+      "automatic_close_grippers": true,
+      "initial_load_state": "unknown",
+      "prepare_duration": 15.0,
+      "prepare_limit_recovery_max_rad": 0.03490658503988659,
+      "prepare_position_tolerance_rad": 0.035,
+      "prepare_start_tolerance_rad": 0.001,
+      "simulation_only": false,
+      "tool_grasp_confirmation": "operator",
+      "prepare_positions_rad": {
+        "body_joint_1": -0.2350928742238524,
+        "body_joint_2": 0.23308980642050695,
+        "arm_l_joint_1": -0.40218784279527603,
+        "arm_l_joint_2": 0.5876814537159302,
+        "arm_l_joint_3": 0.03709946134534665,
+        "arm_l_joint_4": -1.3807791048885028,
+        "arm_l_joint_5": -2.0334726141918096,
+        "arm_l_joint_6": 0.37851056929661986,
+        "arm_l_joint_7": 0.5220833660512779,
+        "arm_r_joint_1": 0.6918175137714978,
+        "arm_r_joint_2": -0.27777735376753454,
+        "arm_r_joint_3": -0.924659043278303,
+        "arm_r_joint_4": 0.3382378418399933,
+        "arm_r_joint_5": 0.09330130410076307,
+        "arm_r_joint_6": 0.11877411597282492,
+        "arm_r_joint_7": 0.06428237849994456
+      },
+      "primitive_library": "package://snowbot_bringup/config/robots/snowbot/primitive-library-1495/manifest.json"
+    },
+    "simulation": {
+      "device_initial_positions_rad": {
+        "body_joint_1": 0.0,
+        "body_joint_2": 0.0,
+        "arm_l_joint_1": 0.0,
+        "arm_l_joint_2": 0.0,
+        "arm_l_joint_3": 0.0,
+        "arm_l_joint_4": 0.0,
+        "arm_l_joint_5": 0.0,
+        "arm_l_joint_6": 0.0,
+        "arm_l_joint_7": 0.0,
+        "arm_l_joint_8": 0.0,
+        "arm_r_joint_1": 0.0,
+        "arm_r_joint_2": 0.0,
+        "arm_r_joint_3": 0.0,
+        "arm_r_joint_4": 0.0,
+        "arm_r_joint_5": 0.0,
+        "arm_r_joint_6": 0.0,
+        "arm_r_joint_7": 0.0,
+        "arm_r_joint_8": 0.0,
+        "head_joint_1": 0.0,
+        "head_joint_2": 0.0
+      },
+      "initial_load_state": "empty",
+      "prepare_duration": 30.0,
+      "simulation_only": true,
+      "tool_grasp_confirmation": "calibrated"
+    }
+  },
+  "prepare_collision_recovery": {
+    "max_penetration_m": 0.0005,
+    "joint_sample_step_rad": 0.001,
+    "max_exit_joint_travel_rad": 0.02,
+    "max_joint_speed_rad_s": 0.05
+  },
+  "primitive_library": "package://snowbot_bringup/config/robots/snowbot/primitive-library/manifest.json",
+  "prepare_positions_rad": {
+    "body_joint_1": -0.12024642854632103,
+    "body_joint_2": 0.15707963267948966,
+    "arm_l_joint_1": -0.7973077506541081,
+    "arm_l_joint_2": 0.3013695063187614,
+    "arm_l_joint_3": 0.31993275523658643,
+    "arm_l_joint_4": -0.8454668237344269,
+    "arm_l_joint_5": -2.3388242448511365,
+    "arm_l_joint_6": 0.21940736999190905,
+    "arm_l_joint_7": 0.9504622624346688,
+    "arm_r_joint_1": 0.673668639488091,
+    "arm_r_joint_2": -0.4913771109548948,
+    "arm_r_joint_3": -0.4190435491041675,
+    "arm_r_joint_4": 0.07446167373825426,
+    "arm_r_joint_5": 0.14562917412369997,
+    "arm_r_joint_6": 0.11984584420224415,
+    "arm_r_joint_7": 0.9285552624668902
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "teleop": {
+    "position_scale": 1.0
+  }
+}

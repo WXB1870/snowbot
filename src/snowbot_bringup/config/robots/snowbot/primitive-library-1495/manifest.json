@@ -1,0 +1,421 @@
+{
+  "schema_version": 1,
+  "validation_passed": true,
+  "tool_id": "g099-half-bend-1495-touch",
+  "kinematic_sha256": "26f3df22b1e77754a8544d8e1ab24572d0a78d794b56653d35721ae2e10f6c6a",
+  "waist_lead_s": 0.0,
+  "posture_reference_margin_rad": 0.027453292519943294,
+  "nominal_position_limits": "shared wide snowbot_control.urdf",
+  "requires_prepared_start": true,
+  "source_backend_limits_aligned": true,
+  "physical_robot_motion_executed": false,
+  "actions": {
+    "Push": {
+      "targets": "Push.json.gz",
+      "sha256": "8342575d02b58055b32a161129731090225ec2f58b29667bcc8868e267801e96",
+      "nominal_duration_s": 1.8,
+      "duration_s": 1.8,
+      "start_node": "Push:start",
+      "end_node": "Push:end",
+      "source": "straight ground stroke with posture synchronized to blade progress",
+      "validation": {
+        "duration_s": 1.8,
+        "limit_fractions": [
+          0.6240449527193369,
+          0.33350794061348227,
+          0.0574799301403954
+        ],
+        "normalized_jerk_rms": 0.013168718784584118,
+        "min_pan_m": -2.423450329303023e-12,
+        "max_pan_m": 2.552541666228647e-06
+      }
+    },
+    "SideScoop": {
+      "targets": "SideScoop.json.gz",
+      "sha256": "46e2dbc021559a694566c4119e521cb3f0aca59b7caefccca891c14002b4b458",
+      "nominal_duration_s": 5.92,
+      "duration_s": 5.92,
+      "start_node": "SideScoop:start",
+      "end_node": "Flip:start",
+      "source": "validated half-bend contact path with local time scaling",
+      "validation": {
+        "duration_s": 5.92,
+        "limit_fractions": [
+          0.6766212935481347,
+          0.8252498822882635,
+          0.6718961027629496
+        ],
+        "normalized_jerk_rms": 0.049540275029562604,
+        "min_pan_m": -1.0800651974729458e-06,
+        "max_pan_m": 0.09438981139320621
+      }
+    },
+    "Flip": {
+      "targets": "Flip.json.gz",
+      "sha256": "e0ddf9b07cb5fc172a736b221ed6a66ddc400dc90ff5425d25f844b07a150b21",
+      "nominal_duration_s": 6.66,
+      "duration_s": 6.66,
+      "start_node": "Flip:start",
+      "end_node": "Dump:end",
+      "source": "validated half-bend contact path with local time scaling",
+      "validation": {
+        "duration_s": 6.66,
+        "limit_fractions": [
+          0.6349287516513353,
+          0.4683720401677782,
+          0.6747103999917057
+        ],
+        "normalized_jerk_rms": 0.028316714983750026,
+        "min_pan_m": 0.09137527523036112,
+        "max_pan_m": 0.44177054764190526
+      }
+    }
+  },
+  "source_commits": {
+    "snowbot_base": "5230d41",
+    "bindu": "d2b8ed6",
+    "branch": "xavier/impedance-control",
+    "reference_validation_framework_base": "14b58b686e989e14cde6f23e95123396d965f2a0",
+    "reference_validation_application_base": "7693ce938494467b59c9ad1d377102180a628a68"
+  },
+  "validation_kind": "116 Isaac empty shovel and pan mesh ground clearance, CAD self and tool-body clearance, offline prepared trajectory executor routes",
+  "transfers": {
+    "PushReverse": {
+      "targets": "PushReverse.json.gz",
+      "sha256": "1e43f062a7aff19b97727ca4ee7cb9ccf90bdab5885c0d3816b077fc04f6eee3",
+      "nominal_duration_s": 3.3,
+      "duration_s": 3.3,
+      "start_node": "Push:end",
+      "end_node": "Push:start",
+      "source": "straight ground stroke with posture synchronized to blade progress",
+      "validation": {
+        "duration_s": 3.3,
+        "limit_fractions": [
+          0.34038815602872924,
+          0.09922550299244082,
+          0.00932807281016184
+        ],
+        "normalized_jerk_rms": 0.002135160535096844,
+        "min_pan_m": -2.4982238500115272e-12,
+        "max_pan_m": 2.5525516617885824e-06
+      }
+    },
+    "BridgeForward": {
+      "targets": "BridgeForward.json.gz",
+      "sha256": "a1dc240e9728ccfddee3e068224404985b71064eea03d53b360f70aaee74377c",
+      "nominal_duration_s": 1.98,
+      "duration_s": 1.98,
+      "start_node": "Push:start",
+      "end_node": "SideScoop:start",
+      "source": "validated half-bend contact path with local time scaling",
+      "validation": {
+        "duration_s": 1.98,
+        "limit_fractions": [
+          0.7129768796256701,
+          0.8243298240272463,
+          0.7172557716555479
+        ],
+        "normalized_jerk_rms": 0.06551767488406064,
+        "min_pan_m": -3.358305018519303e-07,
+        "max_pan_m": 4.295883732075012e-08
+      }
+    },
+    "BridgeReverse": {
+      "targets": "BridgeReverse.json.gz",
+      "sha256": "23fac6a908f3697d353b9b62ae95aca814bdc9be5725752cd3a8541cf9cd32f3",
+      "nominal_duration_s": 1.98,
+      "duration_s": 1.98,
+      "start_node": "SideScoop:start",
+      "end_node": "Push:start",
+      "source": "validated half-bend contact path with local time scaling",
+      "validation": {
+        "duration_s": 1.98,
+        "limit_fractions": [
+          0.7129727024322958,
+          0.8616887274582362,
+          0.7197065903942205
+        ],
+        "normalized_jerk_rms": 0.06485641903381432,
+        "min_pan_m": -3.352271683021435e-07,
+        "max_pan_m": 1.3828934358750544e-07
+      }
+    },
+    "ScoopReturn": {
+      "targets": "ScoopReturn.json.gz",
+      "sha256": "241617c5b4ab9fdb4809ba77349b69ca0ef2eed7d8832464684f6cb1370fe18f",
+      "nominal_duration_s": 4.9,
+      "duration_s": 4.9,
+      "start_node": "Flip:start",
+      "end_node": "SideScoop:start",
+      "source": "validated half-bend contact path with local time scaling",
+      "validation": {
+        "duration_s": 4.9,
+        "limit_fractions": [
+          0.4216370628611162,
+          0.7683254468171425,
+          0.8258541083394088
+        ],
+        "normalized_jerk_rms": 0.074942165453939,
+        "min_pan_m": -1.1403731912107418e-06,
+        "max_pan_m": 0.09137527523004468
+      }
+    },
+    "DumpReturn": {
+      "targets": "DumpReturn.json.gz",
+      "sha256": "286fa13cdee475726ffd31e81b2221ffd7c0774e135214850c54c2c773243d68",
+      "nominal_duration_s": 5.88,
+      "duration_s": 5.88,
+      "start_node": "Dump:end",
+      "end_node": "SideScoop:start",
+      "source": "validated half-bend contact path with local time scaling",
+      "validation": {
+        "duration_s": 5.88,
+        "limit_fractions": [
+          0.7433396474692976,
+          0.6666352749262521,
+          0.8575756927737045
+        ],
+        "normalized_jerk_rms": 0.0466124529208966,
+        "min_pan_m": -4.5573903473261623e-07,
+        "max_pan_m": 0.44176118575069334
+      }
+    },
+    "ReadyToSide": {
+      "targets": "ReadyToSide.json.gz",
+      "start_node": "A:ready",
+      "end_node": "SideScoop:start",
+      "duration_s": 1.46,
+      "nominal_duration_s": 1.46,
+      "sha256": "7e5c82f38dcf82fea76d76fb458c0b2b224f5dddc2efc5a1e5d0e09ac9daa395",
+      "validation": {
+        "duration_s": 1.46,
+        "limit_fractions": [
+          0.813400175067848,
+          0.7376825203504466,
+          0.43809660701423175
+        ],
+        "normalized_jerk_rms": 0.05517350102578234,
+        "min_pan_m": -1.6433521210501567e-12,
+        "max_pan_m": 0.11377398520729334
+      },
+      "source": "raised A loading pose to side scoop start"
+    }
+  },
+  "nodes": {
+    "Push:start": [
+      0.14053154463797188,
+      -0.20654446637380905,
+      -0.2738770463994737,
+      0.09936613605440045,
+      0.8678655148261167,
+      -0.982725989429205,
+      -1.0027618017178679,
+      0.529459972816299,
+      1.203378206510794,
+      0.12073823979419394,
+      -0.31047274433503785,
+      -0.488977521051034,
+      -0.03254954126059427,
+      0.15959730354484578,
+      -0.2628947469489209,
+      0.743477806860358
+    ],
+    "Push:end": [
+      0.24498030480532101,
+      0.1409362344085384,
+      -0.9616483100778136,
+      0.030369046644060347,
+      0.915872850761227,
+      -0.40152246358391896,
+      -1.474880843467155,
+      0.7644101119599498,
+      0.8885219562930498,
+      0.873697283418538,
+      -0.3786108987358377,
+      -0.9080534941445024,
+      -0.7078911773257262,
+      0.4993517614641934,
+      -0.6740326920658654,
+      0.141299557626304
+    ],
+    "SideScoop:start": [
+      0.10060142931468266,
+      -0.004621320174156576,
+      -0.36477266696981736,
+      0.12605197107820407,
+      0.31786482236025015,
+      -1.1771571640454537,
+      -2.047183100330462,
+      0.16934120637585365,
+      1.267132446782271,
+      0.21309230077783864,
+      -0.5699517966696516,
+      -0.44509890291636184,
+      0.33421941059121946,
+      0.18342622443233994,
+      0.08883704487941939,
+      0.8180474091910094
+    ],
+    "Flip:start": [
+      0.1503116407870767,
+      -0.2851430869829873,
+      -0.7117600830630847,
+      0.22907287681899322,
+      0.8395857699329939,
+      -0.7794836838957787,
+      -2.0009486342554346,
+      0.7240967446900651,
+      1.3362951482182164,
+      0.091326333243893,
+      -0.5927329803437994,
+      -0.3209292065870742,
+      -0.02180445401889145,
+      0.22808851789753967,
+      -0.16490235209747117,
+      0.775756302764889
+    ],
+    "Dump:end": [
+      0.07984915876754729,
+      -0.13230188537269738,
+      -1.2847557540278727,
+      0.9808117368302491,
+      0.8563732505233157,
+      -0.9596534635244925,
+      -1.3707334251845331,
+      -1.0038043452737444,
+      1.2753644391272418,
+      0.35125416293529593,
+      -0.3336485551874691,
+      -0.30252174771890045,
+      0.641875710123526,
+      -0.7313410440773559,
+      0.5713603237775867,
+      0.6939515580076849
+    ],
+    "A:ready": [
+      -0.2350928742238524,
+      0.23308980642050695,
+      -0.40218784279527603,
+      0.5876814537159302,
+      0.03709946134534665,
+      -1.3807791048885028,
+      -2.0334726141918096,
+      0.37851056929661986,
+      0.5220833660512779,
+      0.6918175137714978,
+      -0.27777735376753454,
+      -0.924659043278303,
+      0.3382378418399933,
+      0.09330130410076307,
+      0.11877411597282492,
+      0.06428237849994456
+    ]
+  },
+  "home_node": "SideScoop:start",
+  "edges": [
+    {
+      "segment": "Push",
+      "from": "Push:start",
+      "to": "Push:end"
+    },
+    {
+      "segment": "PushReverse",
+      "from": "Push:end",
+      "to": "Push:start"
+    },
+    {
+      "segment": "BridgeForward",
+      "from": "Push:start",
+      "to": "SideScoop:start"
+    },
+    {
+      "segment": "BridgeReverse",
+      "from": "SideScoop:start",
+      "to": "Push:start"
+    },
+    {
+      "segment": "SideScoop",
+      "from": "SideScoop:start",
+      "to": "Flip:start"
+    },
+    {
+      "segment": "ScoopReturn",
+      "from": "Flip:start",
+      "to": "SideScoop:start"
+    },
+    {
+      "segment": "Flip",
+      "from": "Flip:start",
+      "to": "Dump:end"
+    },
+    {
+      "segment": "DumpReturn",
+      "from": "Dump:end",
+      "to": "SideScoop:start"
+    },
+    {
+      "segment": "ReadyToSide",
+      "from": "A:ready",
+      "to": "SideScoop:start"
+    }
+  ],
+  "grasp": {
+    "shaft_separation_m": -0.42000000000000004,
+    "bar_separation_m": 0.015000000000000001,
+    "max_position_error_m": 0.04,
+    "max_axis_error_rad": 0.17453292519943295,
+    "left_frame": "arm_l_ft_sensor",
+    "left_grip_in_flange_m": [
+      0.119,
+      0.0085,
+      0.0
+    ],
+    "left_axis_in_flange": [
+      3.5504620122549835e-09,
+      1.9112149397293896e-08,
+      0.9999999999999997
+    ],
+    "right_frame": "arm_r_ft_sensor",
+    "right_grip_in_flange_m": [
+      0.119,
+      -0.0085,
+      0.0
+    ],
+    "right_axis_in_flange": [
+      2.185458702923424e-16,
+      -8.523361834480354e-17,
+      0.9999999999999992
+    ]
+  },
+  "transition_validation_passed": true,
+  "transition_start_policy": "certified settled action nodes; unknown coupled starts reject",
+  "transition_hold_s": 0.0,
+  "automatic_certified_transition": true,
+  "preparation": {
+    "action": "Prepare",
+    "tool_present": false,
+    "start": "fresh measured joints",
+    "goal_node": "A:ready",
+    "path_checked_before_lease": true,
+    "minimum_duration_s": 2.0
+  },
+  "playback_speed": 1.0,
+  "simulation_only": false,
+  "validation_files": [
+    "validation/routes.json",
+    "validation/cad.json",
+    "validation/metrics-physx.json",
+    "validation/timing.json",
+    "validation/turn-comparison.json"
+  ],
+  "contact_target": {
+    "ground_z_in_base_m": -0.1999982893466955,
+    "working_stroke_clearance_m": 0.0,
+    "shaft_elevation_at_push_start_deg": 63.54810666,
+    "pan_bend_deg": 35.67272261,
+    "upright_handle_top_to_tip_m": 1.495,
+    "A_min_pan_clearance_target_m": 0.1
+  },
+  "validation_source_manifest_sha256": "657c5d1805de03cbf93dd168df8efcd2148a5595a1ce669bad88d024dd715430",
+  "validation_environment": "116 Isaac and offline trajectory checks"
+}

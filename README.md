@@ -48,6 +48,7 @@ python3 -m tools.deployment.deploy build
 |---|---|
 | 真机／仿真装配、启动组件 | [config/deployments/](src/snowbot_bringup/config/deployments/) |
 | Orin 网卡、ROS 域、VR 端口与 TLS 路径 | [machines/orin.json](src/snowbot_bringup/config/deployments/machines/orin.json) |
+| Thor 现场配方、容器环境与操作入口 | [site.json](src/snowbot_bringup/config/deployments/thor/site.json)、[thor-container.env](tools/deployment/thor-container.env)、[thor_container_command.sh](tools/deployment/thor_container_command.sh) |
 | Thor 分机 VR 的 Humble 容器依赖 | [Dockerfile.upper-humble](tools/deployment/Dockerfile.upper-humble) |
 | 输入有效期、双手配对、求解超时、执行时序与诊断 | [runtime_parameters.json](src/snowbot_bringup/config/robots/snowbot/runtime_parameters.json) |
 | 准备姿态、按钮流程与握持确认 | [teleop.json](src/snowbot_bringup/config/robots/snowbot/teleop.json) |
@@ -60,6 +61,8 @@ python3 -m tools.deployment.deploy build
 `teleop.json` 和 `grippers.json` 的公共字段在顶层，环境差异在 `modes.real`／`modes.simulation`。直连与远程 VR 共用输入时序参数。单臂、独立适配和演示配置在 [examples/snowbot/](src/snowbot_bringup/config/examples/snowbot/)，部分默认 launch 和测试仍会引用。
 
 机器配方部署时，从真机模板、底层公共参数和机器覆盖生成 `upper/site.json`、`vendor-position.yaml`。长期修改应进入对应维护源；证书、私钥与生成产物留在机器本地。
+
+Thor 按分机流程构建上层后，将现场配方复制到 `artifacts/robot/upper/site.json`，创建容器时使用 `--env-file tools/deployment/thor-container.env`。配方加载 Thor 的 PICO 准备位、149.5 cm 主动作库以及配套的 145 cm 短铲动作库。Orin 和 Thor 分别从 `tools/deployment/fastdds/` 选择网卡配置，复制为 `artifacts/robot/fastdds-wired.xml`。Orin 现场启用了 EtherCAT 诊断，对应部署目录中的 `artifacts/robot/.ethercat-rx-trace-enabled` 标记。
 
 ## 代码与模型
 
