@@ -11,6 +11,8 @@ RETRACTING = 'shovel_contact_retracting'
 
 class HardContact:
     def __init__(self, config, model):
+        if config.get('trip_force_n') is None:
+            raise ValueError('SHOVEL_HARD_CONTACT_TRIP_FORCE_REQUIRED')
         (self.trip_n, self.release_n, self.max_age, self.takeover_s, self.timeout_s,
          self.arrival_m, self.max_retract_speed) = (float(config[key]) for key in (
             'trip_force_n', 'release_force_n', 'feedback_max_age_s', 'takeover_timeout_s',
@@ -23,16 +25,15 @@ class HardContact:
         self.blade = np.asarray(config['blade_point_in_tool_m'], dtype=float)
         self.offsets = np.asarray(config['wrist_force_offsets_raw'], dtype=float)
         self.scales = np.asarray(config['wrist_force_scales_n_per_raw'], dtype=float)
-        self.gravity = np.asarray(config['static_force_in_base_n'], dtype=float)
         if (self.blade.shape != (3,) or self.offsets.shape != (2, 3) or
-                self.scales.shape != (2,) or not np.all(self.scales) or self.gravity.shape != (3,) or
-                not all(np.isfinite(v).all() for v in (self.blade, self.offsets, self.scales, self.gravity))):
+                self.scales.shape != (2,) or not np.all(self.scales) or
+                not all(np.isfinite(v).all() for v in (self.blade, self.offsets, self.scales))):
             raise ValueError('SHOVEL_HARD_CONTACT_CALIBRATION')
         self.model = model
         self.clear()
 
     def clear(self):
-        self.anchor = self.direction = self.contact = None
+        self.anchor = self.direction = self.force_direction = self.contact = None
         self.trip_at = self.trip_load = None
         self.history = deque()
 
@@ -44,7 +45,7 @@ class HardContact:
         raw = np.asarray(wrench, dtype=float).reshape(2, 6)[:, :3]
         force = sum(frame[:3, :3] @ ((f - offset) * scale)
                     for frame, f, offset, scale in zip(frames, raw, self.offsets, self.scales))
-        return pose, force - self.gravity
+        return pose, force
 
     def scan(self, q, wrench, anchor, target, now, sampled_at):
         pose, force = self.observe(q, wrench, anchor)
@@ -60,14 +61,20 @@ class HardContact:
             self.history.popleft()
         travel = point - self.history[0][1]
         distance = np.linalg.norm(travel)
-        self.direction = travel / distance if distance > self.arrival_m and travel @ advance > 0 else None
-        # A large load still stops when recent measured travel can't establish
-        # a direction. Advancing requests alone can't authorize motion away.
-        detection = advance / lead if lead > self.arrival_m else self.direction
-        load = (float(-force @ detection) if detection is not None
-                else float(np.linalg.norm(force)))
+        measured_direction = travel / distance if distance > self.arrival_m else None
+        if lead > self.arrival_m:
+            detection = advance / lead
+            self.direction = measured_direction if travel @ advance > 0 else None
+        else:
+            detection = self.direction = measured_direction
+        # A push request can justify stopping. Only recent travel can justify
+        # the direction of a powered retract.
+        if detection is None:
+            return False
+        load = float(-force @ detection)
         if load < self.trip_n:
             return False
+        self.force_direction = detection
         self.contact, self.trip_at, self.trip_load = pose.copy(), now, load
         return True
 
@@ -76,7 +83,7 @@ class HardContact:
             raise RuntimeError('SHOVEL_HARD_CONTACT_DIRECTION_UNKNOWN')
         if now - self.trip_at >= self.timeout_s:
             raise RuntimeError('SHOVEL_HARD_CONTACT_RETRACT_TIMEOUT')
-        if -force @ self.direction >= self.trip_load + (self.trip_n - self.release_n):
+        if -force @ self.force_direction >= self.trip_load + (self.trip_n - self.release_n):
             raise RuntimeError('SHOVEL_HARD_CONTACT_LOAD_RISING')
         progress = float((self.blade_at(self.contact) - self.blade_at(pose)) @ self.direction)
         if progress > RETRACT_DISTANCE_M + self.arrival_m:
@@ -99,8 +106,7 @@ class HardContact:
             raise RuntimeError('SHOVEL_HARD_CONTACT_CANDIDATE_PUSHES_FORWARD')
 
     def released(self, force):
-        load = (np.linalg.norm(force) if self.direction is None else -force @ self.direction)
-        return load <= self.release_n
+        return self.force_direction is None or -force @ self.force_direction <= self.release_n
 
 
 class ShovelKinematics:

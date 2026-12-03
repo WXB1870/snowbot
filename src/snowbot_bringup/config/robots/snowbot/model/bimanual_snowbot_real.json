@@ -327,6 +327,7 @@
   "near_self_collision": {
     "pairs": [
       ["arm_l_link_2", "arm_l_link_6"],
+      ["arm_l_link_6", "head_link_2"],
       ["arm_l_link_7", "head_link_2"],
       ["arm_l_link_8", "head_link_2"]
     ],
@@ -348,7 +349,8 @@
   "tracking_feedback": "measured_shared",
   "coupled_locked_joints": [],
   "hard_contact": {
-    "enabled": false
+    "enabled": false,
+    "trip_force_n": null
   },
   "measured_joint_limit_tolerance_rad": 0.03490658503988659,
   "ground_recovery": {

@@ -33,15 +33,16 @@ class HardContactTests(unittest.TestCase):
             takeover_timeout_s=.12, retract_timeout_s=3., max_retract_speed_m_s=.04,
             arrival_tolerance_m=.002, blade_point_in_tool_m=[.5, 0., 0.],
             wrist_force_offsets_raw=[[0., 0., 0.], [0., 0., 0.]],
-            wrist_force_scales_n_per_raw=[1., 1.], static_force_in_base_n=[0., 0., -20.]), Model())
+            wrist_force_scales_n_per_raw=[1., 1.]), Model())
 
     def test_resistance_retracts_five_cm_from_measured_trigger(self):
         guard = self.guard()
         anchor = np.eye(4)
         desired = anchor.copy()
         desired[0, 3] = .08
-        free = [0., 0., -10., 0., 0., 0.] * 2
-        impact = [-13., 0., -10., 0., 0., 0.] * 2
+        free = [0., 0., -100., 0., 0., 0.] * 2
+        impact = [-13., 0., -100., 0., 0., 0.] * 2
+        self.assertFalse(guard.scan({'x': .0}, free, anchor, anchor, .99, .99))
         self.assertFalse(guard.scan({'x': .0}, free, anchor, desired, 1., 1.))
         self.assertTrue(guard.scan({'x': .02}, impact, anchor, desired, 1.08, 1.08))
         pose, force = guard.observe({'x': -.03}, free, anchor)
@@ -49,6 +50,7 @@ class HardContactTests(unittest.TestCase):
         self.assertAlmostEqual(target[0, 3], -.03)
         self.assertAlmostEqual(progress, .05)
         self.assertTrue(arrived)
+        self.assertEqual(force[2], -200.)
         self.assertTrue(guard.released(force))
         with self.assertRaisesRegex(RuntimeError, 'CANDIDATE_PUSHES_FORWARD'):
             guard.candidate({'x': 0.}, (.02,), (.021,))
@@ -58,8 +60,10 @@ class HardContactTests(unittest.TestCase):
     def test_high_load_without_recent_measured_direction_stops_without_retract(self):
         guard = self.guard()
         anchor = np.eye(4)
-        wrench = [-13., 0., -10., 0., 0., 0.] * 2
-        self.assertTrue(guard.scan({'x': 0.}, wrench, anchor, anchor, 1., 1.))
+        desired = anchor.copy()
+        desired[0, 3] = .08
+        wrench = [-13., 0., -100., 0., 0., 0.] * 2
+        self.assertTrue(guard.scan({'x': 0.}, wrench, anchor, desired, 1., 1.))
         pose, force = guard.observe({'x': 0.}, wrench, anchor)
         with self.assertRaisesRegex(RuntimeError, 'DIRECTION_UNKNOWN'):
             guard.target(pose, force, 1.01)
