@@ -91,7 +91,7 @@ void check_target_production(){
 
 void check_bootstrap_interrupts(){
  using namespace position_session;
- for(unsigned scenario=0;scenario<6;++scenario){
+ for(unsigned scenario=0;scenario<10;++scenario){
   ServoNode node;node.position_reference_mode_=2;
   node.position_admission_=std::make_unique<TrajectoryAdmission<Packet>>(node.position_trajectory_,[](auto& result){inspect_entered=true;while(inspect_hold.load())std::this_thread::yield();if(auto e=inspect_servo_command(*result.packet,result.origin.get(),result.context,result.command))throw std::invalid_argument(e);});
   auto make=[&](uint64_t session,uint64_t sequence,uint8_t operation){node.feedback();auto p=std::make_shared<Packet>();const auto now=steady_ns();p->meta.session=session;p->meta.sequence=sequence;p->meta.operation=operation;p->meta.reference_mode=2;p->meta.source_stamp_ns=now;p->meta.expires_at_ns=now+(operation==2?2000000000LL:200000000LL);p->meta.feedback_boot_id=node.position_feedback_.boot;p->meta.feedback_sample=node.position_feedback_.sample;p->meta.middle_instance_id=32;
@@ -99,6 +99,48 @@ void check_bootstrap_interrupts(){
   auto drain=[&](){const auto until=steady_ns()+1000000000;do{node.feedback();periodic_allocations=periodic_deletions=0;count_periodic_memory=true;node.position_poll();count_periodic_memory=false;assert(!periodic_allocations&&!periodic_deletions);assert(steady_ns()<until);std::this_thread::sleep_for(std::chrono::milliseconds(1));}while(node.position_admission_->busy()||node.position_target_pending_);};
   uint64_t session=900+scenario*3;
   if(scenario==1){node.position_submit(make(session-1,1,1));drain();node.position_interrupt();}
+  if(scenario>=6){
+   node.position_submit(make(session-1,1,1));drain();
+   node.position_submit(make(session-1,2,2));drain();
+   std::this_thread::sleep_for(std::chrono::milliseconds(20));
+   const auto generation=node.position_gate_.generation(),enabled_before=uint64_t(enable_requests);
+   const auto deadline=node.position_gate_.deadline();const auto hold=node.position_gate_.last();
+   assert(hold.session==session-1&&hold.operation==2);
+   node.position_local_hold_=node.position_output_.nominal_hold=true;
+   node.position_output_.admission_generation=generation;
+   auto take=make(session,1,1);const auto expiry=take->meta.expires_at_ns;
+   if(scenario!=7)node.position_feedback_.v[7]=.02;
+   if(scenario==7){inspect_hold=true;inspect_entered=false;}
+   node.position_submit(take);
+   if(scenario==7){
+    while(!inspect_entered.load())std::this_thread::yield();
+    node.position_feedback_.v[7]=.02;inspect_hold=false;
+    const auto until=steady_ns()+100000000;
+    while(!node.position_target_pending_){node.feedback();node.position_poll();assert(steady_ns()<until);std::this_thread::yield();}
+   }
+   assert(node.position_target_pending_==take);
+   assert(node.position_gate_.last()==hold&&node.position_gate_.generation()==generation&&enable_requests==enabled_before);
+   if(scenario==9){
+    std::this_thread::sleep_for(std::chrono::milliseconds(210));drain();
+    assert(std::string(node.position_cycle_reason_)=="target_snapshot_or_expired");
+    assert(node.position_gate_.last()==hold&&node.position_gate_.generation()==generation&&node.position_gate_.deadline()==deadline);
+    assert(enable_requests==enabled_before&&!node.position_target_takeover_valid_);
+   }else if(scenario==8){
+    // Cancel while the new request is waiting for rest. The old fixed hold survives.
+    node.position_submit(make(session,2,2));drain();
+    assert(std::string(node.position_cycle_reason_)=="takeover_canceled_before_activation");
+    assert(node.position_gate_.last()==hold&&node.position_gate_.generation()==generation&&node.position_gate_.deadline()==deadline);
+    node.position_feedback_.v[7]=0.;
+    node.position_submit(take);drain();assert(enable_requests==enabled_before&&node.position_gate_.last()==hold);
+    auto fresh_take=make(session+1,1,1);node.position_submit(fresh_take);drain();
+    assert(node.position_gate_.last().session==session+1&&enable_requests==enabled_before+16);
+   }else{
+    node.position_feedback_.v[7]=0.;drain();
+    assert(node.position_gate_.last().session==session&&node.position_gate_.last().expires==expiry);
+    assert(enable_requests==enabled_before+16);
+   }
+   continue;
+  }
   const auto enabled_before=enable_requests;auto take=make(session,1,1);inspect_hold=true;inspect_entered=false;node.position_submit(take);while(!inspect_entered.load())std::this_thread::yield();
   if(scenario<=1){auto pause=make(session,2,2);const auto before=node.position_target_barrier_;count_periodic_memory=true;node.position_submit(pause);count_periodic_memory=false;assert(!periodic_allocations&&!periodic_deletions);assert(node.position_target_barrier_>before&&!node.position_target_takeover_valid_);assert(std::string(node.position_cycle_reason_)=="takeover_canceled_before_activation");}
   else if(scenario==2){count_periodic_memory=true;node.position_interrupt();count_periodic_memory=false;assert(!periodic_allocations&&!periodic_deletions);}

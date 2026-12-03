@@ -754,7 +754,7 @@
 +        position_session::FixedText position_target_error_;
 +        uint64_t position_target_barrier_=0;bool position_target_pause_requested_=false;
 +        int64_t position_target_prepare_ns_=10000000;
-+        void position_target_dispatch();void position_interrupt();
++        void position_target_dispatch();void position_interrupt();void position_interrupt(bool cancel_takeover);
 +        position_session::ServoCommand position_target_takeover_{};bool position_target_takeover_valid_=false;
 +        double trajectory_max_velocity_=.25,trajectory_max_acceleration_=.5,trajectory_max_jerk_=162.;
 +        position_session::Interval position_interval_;
@@ -1081,14 +1081,21 @@
 +        // Grippers keep their independent enable state.
 @@ -2070,0 +2180 @@
 +    if(position_gate_.selected()){position_rejection_="legacy_waist_source_conflict";return;}
-@@ -2219,0 +2330,167 @@
+@@ -2219,0 +2330,175 @@
 +
 +void ServoNode::position_callback(const snowbot_ctl_msgs::msg::PositionSessionServo::SharedPtr packet){
 + if(const char* reason=position_command_graph_.check(*this,"/bindu/position/servo","dual_arm_control_node","snowbot_ctl_msgs/msg/PositionSessionServo")){if(std::string(reason)!="command_source_discovering")position_rejection_=reason;return;}
 + position_submit(packet);
 +}
 +void ServoNode::position_interrupt(){
-+ position_gate_.invalidate_pending(position_target_takeover_valid_?position_target_takeover_.source:position_session::Meta{});
++ position_interrupt(false);
++}
++void ServoNode::position_interrupt(bool cancel_takeover){
++ const auto pending=(position_target_takeover_valid_||cancel_takeover)?position_target_takeover_.source:position_session::Meta{};
++ // Retire a tentative takeover without invalidating a previously adopted fixed hold.
++ const bool preserve_pause=cancel_takeover && position_local_hold_ && position_output_.nominal_hold &&
++   position_gate_.generation()==position_output_.admission_generation;
++ position_gate_.invalidate_pending(pending,preserve_pause);
 + position_target_takeover_valid_=false;position_target_pause_requested_=true;
 + if(position_target_pending_&&position_admission_)position_admission_->defer_packet(position_target_pending_);
 +}
@@ -1117,7 +1124,7 @@
 +  if(cancel_takeover){
 +   // No reference for this session has been adopted. Cancel its takeover before
 +   // activation; this is not a braking trajectory or physical-stop confirmation.
-+   ++position_target_barrier_;position_interrupt();
++   ++position_target_barrier_;position_interrupt(true);
 +   position_target_error_.reason("takeover_canceled_before_activation");position_cycle_reason_=position_target_error_.c_str();
 +   position_rejected_session_=source.session;position_rejected_sequence_=source.sequence;position_acceptance_.rejected.reject(source,position_cycle_reason_);
 +   if(position_receipts_enabled_)position_receipts_.push(source.session,source.sequence,position_feedback_.boot,position_feedback_.sample,ros,false,position_cycle_reason_);
@@ -1151,10 +1158,11 @@
 + position_session::TargetSnapshot snapshot;
 + if(!position_session::fresh(source,ros,position_session::maximum_target_pause_ttl,position_session::maximum_target_ttl)||( !(source==position_gate_.last())&&!position_trajectory_.snapshot(ros,steady,source.operation,position_target_prepare_ns_,position_feedback_.q,snapshot,
 +   position_local_hold_ && position_gate_.generation()==position_output_.admission_generation && !position_output_.failure_reason))){
-+  if(source.operation==1&&position_target_takeover_valid_&&source==position_target_takeover_.source)position_interrupt();
++  if(source.operation==1&&position_target_takeover_valid_&&source==position_target_takeover_.source)position_interrupt(true);
 +  position_acceptance_.rejected.reject(source,"target_snapshot_or_expired");position_rejected_session_=source.session;position_rejected_sequence_=source.sequence;
 +  if(position_output_.failure_reason<position_session::CONTROL_SOURCE_CONFLICT){position_cycle_reason_=position_acceptance_.rejected.reason.c_str();}position_admission_->defer_packet(position_target_pending_);return;
 + }
++ if(snapshot.held_takeover && !position_trajectory_.tuning().takeover_at_rest(position_feedback_.v))return;
 + auto context=position_acceptance_.context(position_gate_,position_instance_id_,position_feedback_gid_);context.barrier=position_target_barrier_;
 + if(position_admission_->submit(std::move(position_target_pending_),trajectory_max_velocity_,trajectory_max_acceleration_,trajectory_max_jerk_,context,position_origin_packet_,snapshot))position_admission_source_=source;
 +}
@@ -1170,7 +1178,7 @@
 +  // pending target exists. New input never cancels a completed valid result.
 +  if(!position_target_pending_&&result->context.barrier==position_target_barrier_&&std::strcmp(error,"target_generation_late")==0)position_target_pending_=result->packet;
 + }else if(error){
-+  if(source.operation==1&&position_target_takeover_valid_&&source==position_target_takeover_.source)position_interrupt();
++  if(source.operation==1&&position_target_takeover_valid_&&source==position_target_takeover_.source)position_interrupt(true);
 +  position_acceptance_.rejected.reject(source,error);position_rejected_session_=source.session;position_rejected_sequence_=source.sequence;
 +  if(position_output_.failure_reason<position_session::CONTROL_SOURCE_CONFLICT)position_cycle_reason_=position_acceptance_.rejected.reason.c_str();
 + }else{

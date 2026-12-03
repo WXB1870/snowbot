@@ -105,6 +105,9 @@ struct TargetTuning {
    trend_min_interval_s>0&&trend_min_interval_s<=trend_max_interval_s&&trend_filter_s>0&&trend_velocity_fraction>0&&trend_velocity_fraction<=1&&
    takeover_velocity_tolerance_rad_s>0&&takeover_position_tolerance_rad>0&&held_takeover_position_tolerance_rad>0;
  }
+ bool takeover_at_rest(const std::array<double,joint_count>& speed)const noexcept {
+  return std::all_of(speed.begin(),speed.end(),[this](double v){return std::abs(v)<=takeover_velocity_tolerance_rad_s;});
+ }
 };
 class TrajectoryQueue {
  using Segment=bindu::execution::PreparedSegment;

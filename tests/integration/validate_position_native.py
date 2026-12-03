@@ -140,7 +140,7 @@ TARGET_FIELDS = r"""
  int64_t position_target_prepare_ns_=10000000;
  double trajectory_max_velocity_=.25,trajectory_max_acceleration_=.5,trajectory_max_jerk_=162.;
  position_session::ServoCommand position_target_takeover_{};bool position_target_takeover_valid_=false;
- void position_interrupt();void position_target_dispatch();void position_submit(const Packet::SharedPtr packet);
+ void position_interrupt();void position_interrupt(bool cancel_takeover);void position_target_dispatch();void position_submit(const Packet::SharedPtr packet);
 """
 
 

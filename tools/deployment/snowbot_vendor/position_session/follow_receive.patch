@@ -156,18 +156,22 @@
 + position_trajectory_.sync_follow_pause(rx.follow_pause_ns);
   auto* result=position_admission_->poll();if(!result){position_target_dispatch();return;}
   const auto source=position_session::meta(result->packet->meta);
-@@ -2347,8 +2349,9 @@
+@@ -2347,8 +2349,13 @@
     position_instance_id_,position_initialized_&&position_startup_complete_&&!shutdown_mode_&&!sigInterrupt.load()&&(session_execution_mode_!="impedance"||session_impedance_ready()),!impedance_enable_,position_policy_,
     position_feedback_,this->now().nanoseconds(),position_session::steady_ns(),position_gate_,position_trajectory_,position_output_,position_interval_):result->error.c_str();
 - if(error&&((std::strcmp(error,"target_generation_late")==0&&position_session::fresh(source,this->now().nanoseconds(),position_session::maximum_target_pause_ttl,position_session::maximum_target_ttl))||std::strcmp(error,"target_superseded_by_pause")==0)){
-+ const bool retry=error && (std::strcmp(error,"target_generation_late")==0 || std::strcmp(error,"target_snapshot_changed")==0);
-+ if(error&&((retry&&position_session::fresh(source,this->now().nanoseconds(),position_session::maximum_target_pause_ttl,position_session::maximum_target_ttl))||std::strcmp(error,"target_superseded_by_pause")==0)){
++ const bool wait_for_rest=error && source.operation==1 && result->prepared && result->prepared->held_takeover &&
++   std::strcmp(error,"trajectory_takeover_seed")==0 && !position_trajectory_.tuning().takeover_at_rest(position_feedback_.v);
++ const bool retry=error && (wait_for_rest || std::strcmp(error,"target_generation_late")==0 ||
++   std::strcmp(error,"target_snapshot_changed")==0) && position_session::fresh(
++     source,this->now().nanoseconds(),position_session::maximum_target_pause_ttl,position_session::maximum_target_ttl);
++ if(error&&(retry||std::strcmp(error,"target_superseded_by_pause")==0)){
    // A late ordinary result is retried from a new dated snapshot if no newer
    // pending target exists. New input never cancels a completed valid result.
 -  if(!position_target_pending_&&result->context.barrier==position_target_barrier_&&std::strcmp(error,"target_generation_late")==0)position_target_pending_=result->packet;
 +  if(!position_target_pending_&&result->context.barrier==position_target_barrier_&&retry)position_target_pending_=result->packet;
   }else if(error){
-   if(source.operation==1&&position_target_takeover_valid_&&source==position_target_takeover_.source)position_interrupt();
+   if(source.operation==1&&position_target_takeover_valid_&&source==position_target_takeover_.source)position_interrupt(true);
 @@ -2367,5 +2370,5 @@
  
   }

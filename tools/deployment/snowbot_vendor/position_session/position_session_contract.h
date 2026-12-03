@@ -43,8 +43,9 @@ public:
  // Session identities increase at the source (wire 5).
  // A constant-size watermark also retires cancelled, unadopted takeovers.
  // Never evict old identities: restamping or resequencing cannot revive them.
- void invalidate_pending(const Meta& pending){
-  ++generation_;interrupted_=true;deadline_=0;
+ void invalidate_pending(const Meta& pending,bool preserve_pause=false){
+  if(!preserve_pause || last_.operation!=2 || pending.session<=last_.session){++generation_;deadline_=0;}
+  interrupted_=true;
   session_watermark_=std::max(session_watermark_,pending.session);
  }
  uint64_t generation()const{return generation_;}
