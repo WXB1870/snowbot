@@ -327,7 +327,7 @@
   "near_self_collision": {
     "pairs": [
       ["arm_l_link_1", "arm_l_link_6"],
-      {"links": ["arm_l_link_2", "arm_l_link_6"], "clearance_m": 0.045},
+      {"links": ["arm_l_link_2", "arm_l_link_6"], "clearance_m": 0.045, "hold_tolerance_m": 0.00025},
       ["arm_l_link_6", "head_link_2"],
       ["arm_l_link_7", "head_link_2"],
       ["arm_l_link_8", "head_link_2"]
