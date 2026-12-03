@@ -16,6 +16,8 @@ from tests.support.pico import Rig
 
 
 class HardContactTests(unittest.TestCase):
+    control_point = np.zeros(3)
+
     def guard(self):
         from snowbot_teleop.hard_contact import HardContact
 
@@ -29,7 +31,7 @@ class HardContactTests(unittest.TestCase):
                 pose[:3, 3] = q['x'], 0., 0.
                 return (frame, frame), pose
 
-        return HardContact(dict(trip_force_n=20., release_force_n=6., feedback_max_age_s=.2,
+        return HardContact(dict(trip_force_n=200., release_force_n=25., feedback_max_age_s=.2,
             takeover_timeout_s=.12, retract_timeout_s=3., max_retract_speed_m_s=.04,
             arrival_tolerance_m=.002, blade_point_in_tool_m=[.5, 0., 0.],
             wrist_force_offsets_raw=[[0., 0., 0.], [0., 0., 0.]],
@@ -40,34 +42,63 @@ class HardContactTests(unittest.TestCase):
         anchor = np.eye(4)
         desired = anchor.copy()
         desired[0, 3] = .08
-        free = [0., 0., -100., 0., 0., 0.] * 2
-        impact = [-13., 0., -100., 0., 0., 0.] * 2
-        self.assertFalse(guard.scan({'x': .0}, free, anchor, anchor, .99, .99))
-        self.assertFalse(guard.scan({'x': .0}, free, anchor, desired, 1., 1.))
-        self.assertTrue(guard.scan({'x': .02}, impact, anchor, desired, 1.08, 1.08))
+        free = [0., 0., -350.]
+        impact = [-200., 0., -350.]
+        self.assertFalse(guard.scan({'x': .0}, free, anchor, anchor, .99, .99, self.control_point))
+        self.assertFalse(guard.scan({'x': .0}, free, anchor, desired, 1., 1., self.control_point))
+        self.assertTrue(guard.scan({'x': .02}, impact, anchor, desired, 1.08, 1.08, self.control_point))
         pose, force = guard.observe({'x': -.03}, free, anchor)
         target, progress, arrived = guard.target(pose, force, 2.4)
         self.assertAlmostEqual(target[0, 3], -.03)
         self.assertAlmostEqual(progress, .05)
         self.assertTrue(arrived)
-        self.assertEqual(force[2], -200.)
+        self.assertEqual(force[2], -350.)
         self.assertTrue(guard.released(force))
         with self.assertRaisesRegex(RuntimeError, 'CANDIDATE_PUSHES_FORWARD'):
             guard.candidate({'x': 0.}, (.02,), (.021,))
         with self.assertRaisesRegex(RuntimeError, 'LOAD_RISING'):
-            guard.target(pose, np.array([-49., 0., 0.]), 2.4)
+            guard.target(pose, np.array([-400., 0., 0.]), 2.4)
 
     def test_high_load_without_recent_measured_direction_stops_without_retract(self):
         guard = self.guard()
         anchor = np.eye(4)
         desired = anchor.copy()
         desired[0, 3] = .08
-        wrench = [-13., 0., -100., 0., 0., 0.] * 2
-        self.assertTrue(guard.scan({'x': 0.}, wrench, anchor, desired, 1., 1.))
-        pose, force = guard.observe({'x': 0.}, wrench, anchor)
+        right_force = [-200., 0., -350.]
+        self.assertTrue(guard.scan({'x': 0.}, right_force, anchor, desired, 1., 1., self.control_point))
+        pose, force = guard.observe({'x': 0.}, right_force, anchor)
         with self.assertRaisesRegex(RuntimeError, 'DIRECTION_UNKNOWN'):
             guard.target(pose, force, 1.01)
         self.assertFalse(guard.released(force))
+
+    def test_push_compares_only_opposing_right_wrist_component(self):
+        guard = self.guard()
+        anchor = np.eye(4)
+        desired = anchor.copy()
+        desired[1, 3] = .08
+        for t, right_force in enumerate(([-350., 0., 0.], [0., 350., 0.], [0., -199.9, -350.]), 1):
+            with self.subTest(right_force=right_force):
+                self.assertFalse(guard.scan({'x': 0.}, right_force, anchor, desired, t, t,
+                                            self.control_point))
+        self.assertTrue(guard.scan({'x': 0.}, [0., -200., 0.], anchor, desired, 4., 4.,
+                                   self.control_point))
+
+    def test_loaded_tilt_and_lift_do_not_trip_after_recent_push(self):
+        anchor = np.eye(4)
+        push = anchor.copy()
+        push[0, 3] = .08
+        tilt, lift = anchor.copy(), anchor.copy()
+        tilt[:3, :3] = [[0., 0., 1.], [0., 1., 0.], [-1., 0., 0.]]
+        tilt[0, 3] = .05
+        lift[:3, 3] = .05, 0., .14
+        for target in (tilt, lift):
+            guard = self.guard()
+            self.assertFalse(guard.scan({'x': 0.}, [0., 0., -100.], anchor, push, 1., 1.,
+                                        self.control_point))
+            # The previous advance was +X and would see more than 200 N.
+            self.assertFalse(guard.scan({'x': .02}, [-280., 0., -350.], anchor, target,
+                                        1.05, 1.05, self.control_point))
+            self.assertIsNone(guard.contact)
 
     def test_b_after_retract_restores_control_even_with_grips_held(self):
         from snowbot_teleop.hard_contact import RETRACTED

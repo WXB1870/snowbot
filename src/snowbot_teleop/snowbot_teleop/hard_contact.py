@@ -23,12 +23,13 @@ class HardContact:
                 and self.takeover_s < self.timeout_s and self.arrival_m < RETRACT_DISTANCE_M):
             raise ValueError('SHOVEL_HARD_CONTACT_CONFIG')
         self.blade = np.asarray(config['blade_point_in_tool_m'], dtype=float)
-        self.offsets = np.asarray(config['wrist_force_offsets_raw'], dtype=float)
-        self.scales = np.asarray(config['wrist_force_scales_n_per_raw'], dtype=float)
-        if (self.blade.shape != (3,) or self.offsets.shape != (2, 3) or
-                self.scales.shape != (2,) or not np.all(self.scales) or
-                not all(np.isfinite(v).all() for v in (self.blade, self.offsets, self.scales))):
+        offsets = np.asarray(config['wrist_force_offsets_raw'], dtype=float)
+        scales = np.asarray(config['wrist_force_scales_n_per_raw'], dtype=float)
+        if (self.blade.shape != (3,) or offsets.shape != (2, 3) or scales.shape != (2,) or
+                not np.isfinite(self.blade).all() or not np.isfinite(offsets[1]).all() or
+                not math.isfinite(scales[1]) or scales[1] == 0):
             raise ValueError('SHOVEL_HARD_CONTACT_CALIBRATION')
+        self.right_offset, self.right_scale = offsets[1], scales[1]
         self.model = model
         self.clear()
 
@@ -40,40 +41,41 @@ class HardContact:
     def blade_at(self, pose):
         return pose[:3, 3] + pose[:3, :3] @ self.blade
 
-    def observe(self, q, wrench, anchor=None):
-        frames, pose = self.model(q, anchor)
-        raw = np.asarray(wrench, dtype=float).reshape(2, 6)[:, :3]
-        force = sum(frame[:3, :3] @ ((f - offset) * scale)
-                    for frame, f, offset, scale in zip(frames, raw, self.offsets, self.scales))
+    def observe(self, q, right_force, anchor=None):
+        (_, right), pose = self.model(q, anchor)
+        force = right[:3, :3] @ ((np.asarray(right_force) - self.right_offset) * self.right_scale)
         return pose, force
 
-    def scan(self, q, wrench, anchor, target, now, sampled_at):
-        pose, force = self.observe(q, wrench, anchor)
+    def push_axis(self, start, end, control_point):
+        turn = end[:3, :3] - start[:3, :3]
+        advance = end[:3, 3] - start[:3, 3] + turn @ control_point
+        horizontal = np.linalg.norm(advance[:2])
+        # Tilting about the tracked point moves the blade even without a push.
+        blade_rotation = np.linalg.norm(turn @ (self.blade - control_point))
+        if horizontal <= max(self.arrival_m, abs(advance[2]), blade_rotation):
+            return None
+        return np.array([*advance[:2], 0.]) / horizontal
+
+    def scan(self, q, right_force, anchor, target, now, sampled_at, control_point):
+        pose, force = self.observe(q, right_force, anchor)
         if self.anchor is not anchor:
             self.history.clear()
         self.anchor = anchor
-        point = self.blade_at(pose)
-        advance = self.blade_at(target) - point
-        lead = np.linalg.norm(advance)
         if not self.history or sampled_at > self.history[-1][0]:
-            self.history.append((sampled_at, point))
+            self.history.append((sampled_at, pose))
         while self.history and self.history[0][0] < sampled_at - self.max_age:
             self.history.popleft()
-        travel = point - self.history[0][1]
-        distance = np.linalg.norm(travel)
-        measured_direction = travel / distance if distance > self.arrival_m else None
-        if lead > self.arrival_m:
-            detection = advance / lead
-            self.direction = measured_direction if travel @ advance > 0 else None
-        else:
-            detection = self.direction = measured_direction
-        # A push request can justify stopping. Only recent travel can justify
-        # the direction of a powered retract.
+        detection = self.push_axis(pose, target, control_point)
         if detection is None:
             return False
         load = float(-force @ detection)
         if load < self.trip_n:
             return False
+        # A push request can justify stopping. Only recent travel can justify
+        # the direction of a powered retract.
+        measured_direction = self.push_axis(self.history[0][1], pose, control_point)
+        self.direction = (measured_direction if measured_direction is not None and
+                          measured_direction @ detection > 0 else None)
         self.force_direction = detection
         self.contact, self.trip_at, self.trip_load = pose.copy(), now, load
         return True

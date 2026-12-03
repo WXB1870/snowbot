@@ -92,16 +92,18 @@ class SnowbotToolNode(BimanualToolNode):
     def contact_sample(self):
         guard = self.contact_guard
         msg = self.contact_health.require_observation(guard.max_age)
-        if (msg.valid_mask != 0xfffff or getattr(msg, 'sensor_valid_mask', 0) != 3 or len(msg.wrench) != 12 or
-                len(msg.sensor_age) != 2 or not all(math.isfinite(x) for x in msg.wrench) or
-                not all(0 <= age <= guard.max_age - max(0., self.now()-seconds(msg.header.stamp))
-                        for age in msg.sensor_age)):
+        right_force = getattr(msg, 'wrench', ())[6:9]
+        sensor_age = getattr(msg, 'sensor_age', ())
+        publication_age = max(0., self.now()-seconds(msg.header.stamp))
+        if (msg.valid_mask != 0xfffff or not (getattr(msg, 'sensor_valid_mask', 0) & 2) or
+                len(right_force) != 3 or len(sensor_age) != 2 or not all(math.isfinite(x) for x in right_force) or
+                not 0 <= sensor_age[1] <= guard.max_age - publication_age):
             raise RuntimeError('SHOVEL_HARD_CONTACT_WRENCH_UNAVAILABLE')
         stamp, servo = self.contact_health.states.get('servo', (0., None))
         if (servo is None or not servo.feedback_ready or not 0 <= self.now()-stamp <= self.cfg['feedback_max_age'] or
                 servo.stop_policy != 'measured_hold'):
             raise RuntimeError('SHOVEL_HARD_CONTACT_POWERED_HOLD_UNAVAILABLE')
-        return self.contact_q, msg.wrench
+        return self.contact_q, right_force
 
     def protect_shovel(self, goal, session, accepted, protective_accepted):
         if not goal.request.task_id.startswith('pico_') or session.target is None:
@@ -109,10 +111,10 @@ class SnowbotToolNode(BimanualToolNode):
         guard = self.contact_guard
         now = time.monotonic()
         try:
-            q, wrench = self.contact_sample()
+            q, right_force = self.contact_sample()
             if guard.contact is None:
-                if not guard.scan(q, wrench, session.anchor_tool, session.target, now,
-                                  self.contact_health.measurement_stamp):
+                if not guard.scan(q, right_force, session.anchor_tool, session.target, now,
+                                  self.contact_health.measurement_stamp, session.control_point_in_tool):
                     return None
                 self.contact_latched = True
                 goal.publish_feedback(self.contact_feedback(session, accepted))
@@ -125,11 +127,12 @@ class SnowbotToolNode(BimanualToolNode):
                     not 0 <= self.now()-view.get('stamp', 0.) <= self.cfg['feedback_max_age']):
                 raise RuntimeError('SHOVEL_HARD_CONTACT_BASE_STATE_UNAVAILABLE')
             base = view.get('base')
+                    push_direction_in_base=guard.force_direction.tolist(),
             if base and base['writable'] and base['stop_confirmed'] is not True:
                 raise RuntimeError('SHOVEL_HARD_CONTACT_BASE_MOVING_OR_UNCONFIRMED')
             if not protective_accepted and now-guard.trip_at >= guard.takeover_s:
                 raise RuntimeError('SHOVEL_HARD_CONTACT_TAKEOVER_TIMEOUT')
-            pose, force = guard.observe(q, wrench, session.anchor_tool)
+            pose, force = guard.observe(q, right_force, session.anchor_tool)
             target, progress, arrived = guard.target(pose, force, now)
             if protective_accepted and arrived:
                 self.event('SHOVEL_HARD_CONTACT_RETRACT_END', json.dumps(dict(
@@ -158,8 +161,8 @@ class SnowbotToolNode(BimanualToolNode):
             return await super().recover(request, reply)
 
         def check_load():
-            q, wrench = self.contact_sample()
-            _, force = self.contact_guard.observe(q, wrench, self.contact_guard.anchor)
+            q, right_force = self.contact_sample()
+            _, force = self.contact_guard.observe(q, right_force, self.contact_guard.anchor)
             if not self.contact_guard.released(force):
                 raise RuntimeError('SHOVEL_HARD_CONTACT_LOAD_NOT_RELEASED')
 
