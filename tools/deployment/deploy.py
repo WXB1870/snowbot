@@ -1020,8 +1020,9 @@ def executor_command(files, settings, runs, execution_mode, namespace):
 
 
 def replay_commands(frontend, cfg, runs, execution_mode, stamp, *, files=None, namespace=None):
+    library = (files or {}).get('primitive_library', cfg/'primitive-library/manifest.json')
     common = [sys.executable, '-u', '-m', 'snowbot_bringup.runtime.snowbot_primitive_replay',
-              '--library', str(cfg/'primitive-library/manifest.json'),
+              '--library', str(library),
               '--execution-mode', execution_mode, '--execute']
     if files:
         common += ['--robot-config', str(files['robot_config']),
@@ -1032,7 +1033,8 @@ def replay_commands(frontend, cfg, runs, execution_mode, stamp, *, files=None, n
     if frontend in ('replay', 'prepare'):
         result.append([*common, '--action', 'Prepare', '--speed', '0.5', '--output', str(runs/f'Prepare-{stamp}.jsonl')])
     if frontend in ('replay', 'menu'):
-        result.append([*common, '--interactive', '--speed', '1.0', '--tool-id', 'g099-curved', '--output-dir', str(runs)])
+        tool_id = json.loads(library.read_text())['tool_id']
+        result.append([*common, '--interactive', '--speed', '1.0', '--tool-id', tool_id, '--output-dir', str(runs)])
     return result
 
 
@@ -1084,9 +1086,15 @@ def operator(bindu, workspace, frontend, *, home=False, machine_name=None, machi
         mode = base_mode(states)
         print('BASE_CONNECTED execution_mode='+mode, flush=True)
         if frontend != 'vr':
-            from snowbot_hardware.parameters import load_parameters
+            from bindu_contracts.resources import resource_file
+            from snowbot_hardware.parameters import load_mode_config, load_parameters
             cfg = Path(get_package_share_directory('snowbot_bringup'))/'config/robots/snowbot'
             site, files = operator_config(workspace, cfg, machine)
+            if site.get('pico_config'):
+                pico = resource_file(site['pico_config'], owner=workspace/'upper/site.json')
+                library = load_mode_config(pico, 'real').get('primitive_library')
+                if library:
+                    files['primitive_library'] = resource_file(library, owner=pico)
             namespace = site['namespace'].strip('/')
             lock = startup_lock(int(os.environ.get('ROS_DOMAIN_ID', '0')), namespace)
             stamp = time.strftime('%Y%m%d-%H%M%S')+f'-{os.getpid()}'
