@@ -21,10 +21,28 @@ from snowbot_teleop.replay import (
 )
 
 
-def replay_collision_checker(robot, recipe, manifest, library):
+def load_replay_robot(robot_config):
+    from bindu_contracts.resources import package_share
+    from bindu_contracts.teleoperation import load_tool_config
+    from bindu_runtime.robot_setup import RobotSetup
+
+    if robot_config is None:
+        robot_config = package_share('snowbot_bringup')/'config/robots/snowbot/model/robot_snowbot_real.json'
+    robot = RobotSetup.load(robot_config)
+    return robot, load_tool_config(robot.tool_config)
+
+
+def replay_collision_checker(robot, tool_config, manifest, library):
+    recipe = tool_config['demo']
+    override = manifest.get('held_tool_urdf')
+    if not (override or recipe.get('collision_pair_policy')):
+        return None
+
+    import numpy as np
     from bindu_kinematics.tool_geometry import make_collision_checker
 
-    override = manifest.get('held_tool_urdf')
+    recipe = dict(recipe, left_grip_in_tool_m=(np.linalg.inv(np.array(tool_config['left_to_tool']).reshape(4,4))
+                  @ np.r_[recipe['grip_offset_m'], 1.])[:3].tolist())
     if not override:
         return make_collision_checker(robot.display_urdf, recipe, tool_present=True, validation_only=True)
 
@@ -52,7 +70,7 @@ def confirm_prepare_grippers(port, operation):
     port.grippers(operation)
 
 
-def execute(args, plan):
+def execute(args, plan, *, prepared_tool=None):
     # Deliberately absent from offline preview and unit tests.
     import rclpy
     from rclpy.signals import SignalHandlerOptions
@@ -60,17 +78,15 @@ def execute(args, plan):
     from bindu_interfaces.msg import ExecutionState, GripperState, MotionCommand, RuntimeEvent
     from bindu_interfaces.srv import Lease, SubmitMotion, ControlExecution, GripperControl
     from std_srvs.srv import Trigger
-    from bindu_runtime.robot_setup import RobotSetup
     from bindu_runtime.common import stamp
 
     from bindu_contracts.resources import package_share
-    if args.robot_config is None:
-        args.robot_config = package_share('snowbot_bringup')/'config/robots/snowbot/model/robot_snowbot_real.json'
-    robot = RobotSetup.load(args.robot_config)
     from snowbot_hardware.parameters import load_parameters, load_mode_config
+    if prepared_tool is None:
+        robot, tool_config = load_replay_robot(args.robot_config)
+    else:
+        robot, tool_config, held_checker = prepared_tool
     settings = load_parameters(args.parameters_config)
-    from bindu_contracts.teleoperation import load_tool_config
-    tool_config = load_tool_config(robot.tool_config)
     gripper_path = args.gripper_config
     if gripper_path is None:
         gripper_path = robot.tool_config.with_name('grippers.json')
@@ -255,14 +271,13 @@ def execute(args, plan):
                     accelerations=list(a), time_from_start=Duration(sec=at.sec, nanosec=at.nanosec)))
             record('trajectory', identity=self.replay_identity, joint_names=list(NAMES),
                    sample_period_s=timing['period_s'], stage='prepared_reference')
-            recipe = tool_config['demo']
-            check_held = not empty_handed and (manifest.get('held_tool_urdf') or recipe.get('collision_pair_policy'))
-            if check_held:
+            checker = None
+            if not empty_handed:
+                checker = (replay_collision_checker(robot, tool_config, manifest, args.library)
+                           if prepared_tool is None else held_checker)
+            if checker is not None:
                 import numpy as np
                 context = self.collision_context
-                recipe = dict(recipe, left_grip_in_tool_m=(np.linalg.inv(np.array(tool_config['left_to_tool']).reshape(4,4))
-                              @ np.r_[recipe['grip_offset_m'], 1.])[:3].tolist())
-                checker = replay_collision_checker(robot, recipe, manifest, args.library)
                 samples = []
                 # The selected policy reconstructs the shovel from the two hand frames.
                 identity = np.eye(4)
@@ -270,14 +285,14 @@ def execute(args, plan):
                 t = min(k*timing['period_s'], plan.duration)
                 q,v,a = plan.state(t)
                 record('trajectory_sample', t=t, q=q, qd=v, qdd=a)
-                if check_held:
+                if checker is not None:
                     samples.append(dict(t=t, q=context | dict(zip(NAMES, q)), tool=identity))
-            if check_held:
-                checker(samples)
+            if checker is not None:
+                checker(samples, reuse_validated_poses=False)
             # Slow preparation cannot turn queued observations into current data.
             prepared_at = self.ros()
             wait(lambda: latest['state'][0].stamp.sec+latest['state'][0].stamp.nanosec*1e-9 >= prepared_at, 1.)
-            if check_held:
+            if checker is not None:
                 fresh, _ = self.state()
                 if any(abs(fresh[n]-value) > args.start_tolerance for n,value in context.items()):
                     raise RuntimeError('REPLAY_COLLISION_CONTEXT_CHANGED')
@@ -392,7 +407,7 @@ def execute(args, plan):
         log.close()
 
 
-def replay_action(args, parser):
+def replay_action(args, parser, *, prepared_tool=None):
     manifest = load_library(args.library.resolve())
     if args.action == 'Prepare':
         plan = load_replay(args.library, manifest['home_node'].split(':')[0], args.speed, waist_lead_s=0.)
@@ -415,7 +430,7 @@ def replay_action(args, parser):
     if args.execute:
         if not args.output or (args.action != 'Prepare' and not args.tool_id):
             parser.error('--execute requires --output, and --tool-id except for empty-handed Prepare')
-        execute(args, plan)
+        execute(args, plan, prepared_tool=prepared_tool)
     else:
         print(json.dumps(dict(execution_mode=args.execution_mode, route=list(getattr(plan, 'route', (args.action,))), action=args.action, duration_s=plan.duration, speed=args.speed,
                               waist_lead_s=plan.waist_lead_s, posture_reference_margin_rad=plan.reference_margin_rad,
@@ -425,7 +440,7 @@ def replay_action(args, parser):
 
 
 def interactive_replay(args, parser):
-    manifest = json.loads(args.library.read_text())
+    manifest = load_library(args.library.resolve())
     items = manifest.get('transfers', {}) | manifest['actions']
     state, node = 'ready', args.from_node or manifest['preparation']['goal_node']
     commands = {
@@ -441,7 +456,7 @@ def interactive_replay(args, parser):
         'dumped': '翻倒完成，直接按 Enter 连续退回侧前铲初始位',
     }
     short_library = args.library.parent.parent/'primitive-library-1450/manifest.json'
-    short = json.loads(short_library.read_text()) if short_library.is_file() else None
+    short = load_library(short_library.resolve()) if short_library.is_file() else None
     short_mode = args.library.resolve() == short_library.resolve()
     at_loading_pose = node == manifest['preparation']['goal_node']
     can_select_short = (short and short.get('validation_passed') and short.get('transition_validation_passed')
@@ -458,6 +473,8 @@ def interactive_replay(args, parser):
     elif can_select_short:
         commands['ready']['4'] = ('Push', 'short_pushed')
         prompts['ready'] = '按已装铲具选择：149.5 cm 输入 1 前推或 2 侧前铲，145 cm 输入 4 前推'
+    robot, tool_config = load_replay_robot(args.robot_config)
+    checker = replay_collision_checker(robot, tool_config, manifest, args.library)
     while True:
         options = commands[state]
         prompt = prompts[state]
@@ -480,6 +497,7 @@ def interactive_replay(args, parser):
             manifest = short
             items = manifest['transfers'] | manifest['actions']
             node = manifest['preparation']['goal_node']
+            checker = replay_collision_checker(robot, tool_config, manifest, short_library)
         if short_mode:
             selected.library = short_library
             selected.tool_id = manifest['tool_id']
@@ -491,7 +509,7 @@ def interactive_replay(args, parser):
         selected.transition_hold_s = 0.
         selected.output = args.output_dir/(time.strftime('%Y%m%d-%H%M%S')+'-'+
                                           selected.action+'-'+uuid.uuid4().hex[:8]+'.jsonl')
-        replay_action(selected, parser)
+        replay_action(selected, parser, prepared_tool=(robot, tool_config, checker))
         state = following
         if action == 'ReturnToPrepare':
             node = manifest['preparation']['goal_node']
