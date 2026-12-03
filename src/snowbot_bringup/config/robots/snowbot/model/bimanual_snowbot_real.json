@@ -326,6 +326,7 @@
   "geometry_step_backtracking": true,
   "near_self_collision": {
     "pairs": [
+      ["arm_l_link_1", "arm_l_link_6"],
       ["arm_l_link_2", "arm_l_link_6"],
       ["arm_l_link_6", "head_link_2"],
       ["arm_l_link_7", "head_link_2"],
