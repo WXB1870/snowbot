@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from bindu_contracts.teleoperation import VRFrame
 from bindu_teleoperation.vr.receiver import decode_controller, ButtonCounters
-from snowbot_teleop.control import PicoControl, PicoFeedback, FLIP_STAGES, PICO_MAPPING, temporary_capture_refusal
+from snowbot_teleop.control import PicoControl, PicoFeedback, PicoIntent, FLIP_STAGES, PICO_MAPPING, temporary_capture_refusal
 from bindu_teleoperation.bimanual_session import BimanualSession
 
 
@@ -765,28 +765,28 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         node.stop_request=barrier;node.position_ops=S(recover=AsyncMock())
         node.handoff_complete=False
         node.control=S(update_feedback=Mock(),rest=lambda _:True);node.feedback=Mock()
-        await node.recover(S(token=1))
+        await node.recover(PicoIntent(1,'recover'))
         self.assertIsNone(node.stop_request);node.position_ops.recover.assert_awaited_once()
         self.assertTrue(node.handoff_complete)
         for change in ({'lease_epoch':3},{'lease_active':True},{'stop_failures':['vendor_hold']}):
             state.lease_epoch=2;state.lease_active=False;state.stop_failures=[]
             for key,value in change.items():setattr(state,key,value)
             node.stop_request=barrier;node.position_ops.recover.reset_mock()
-            with self.assertRaisesRegex(RuntimeError,'STOP_NOT_CONFIRMED'):await node.recover(S(token=2))
+            with self.assertRaisesRegex(RuntimeError,'STOP_NOT_CONFIRMED'):await node.recover(PicoIntent(2,'recover'))
             self.assertIs(node.stop_request,barrier);node.position_ops.recover.assert_not_awaited()
         state.lease_epoch=2;state.lease_active=False;state.stop_failures=[]
         context=dict(instance_id='executor',epoch=1)
         node.tool_request=context;node.tool_goal=S(accepted=True)
         node.tool_result=S(done=lambda:False)
         with self.assertRaisesRegex(RuntimeError,'OWNERSHIP_UNRESOLVED:TOOL_RESULT'):
-            await node.recover(S(token=3))
+            await node.recover(PicoIntent(3,'recover'))
         self.assertIs(node.tool_request,context)
         node.tool_result=S(done=lambda:True,result=lambda:S(result=S(code='BIMANUAL_WORKER_TIMEOUT:STOP_UNCONFIRMED')))
         node.tool_recover_client.call_async.return_value=S(ok=False,code='BIMANUAL_RECOVERY_STOP_NOT_CONFIRMED:DRIVE_FAULT')
-        with self.assertRaisesRegex(RuntimeError,'DRIVE_FAULT'):await node.recover(S(token=4))
+        with self.assertRaisesRegex(RuntimeError,'DRIVE_FAULT'):await node.recover(PicoIntent(4,'recover'))
         self.assertIs(node.tool_request,context)
         node.tool_recover_client.call_async.return_value=S(ok=True)
-        await node.recover(S(token=5))
+        await node.recover(PicoIntent(5,'recover'))
         self.assertIsNone(node.tool_request);self.assertIsNone(node.tool_goal);self.assertIsNone(node.tool_result)
         self.assertEqual(node.tool_phase,'inactive')
         # A timed-out tool acquisition may later be explicitly denied at the
@@ -794,7 +794,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         state.lease_epoch=0;node.tool_request=context;node.tool_goal=S(accepted=True)
         node.tool_result=S(done=lambda:True,result=lambda:S(result=S(code='LEASE_TIMEOUT:STOP_UNCONFIRMED')))
         node.stop_request=barrier
-        await node.recover(S(token=6))
+        await node.recover(PicoIntent(6,'recover'))
         self.assertIsNone(node.tool_request)
         self.assertEqual(node.tool_recover_client.call_async.call_args.args[0].epoch,0)
 
@@ -815,7 +815,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         node.stop_request=None;node.confirmed_stop=barrier
         node.position_ops=S(recover=AsyncMock())
         node.control=S(update_feedback=Mock(),rest=lambda _:True);node.feedback=Mock()
-        await node.recover(S(token=1))
+        await node.recover(PicoIntent(1,'recover'))
         node.position_ops.recover.assert_awaited_once()
         node.tool_recover_client.call_async.assert_called_once()
         for change in ({'instance_id':'other'},{'lease_epoch':1},{'feedback_stamp':9.7},
@@ -823,14 +823,52 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(change=change):
                 node.reading.return_value=(S(**(vars(state)|change)),{'joint':0.})
                 with self.assertRaisesRegex(RuntimeError,'STOP_NOT_CONFIRMED'):
-                    await node.recover(S(token=2))
+                    await node.recover(PicoIntent(2,'recover'))
         node.reading.return_value=(state,{'joint':0.})
         node.stop_request=dict(barrier,failed=True)
-        with self.assertRaisesRegex(RuntimeError,'STOP_NOT_CONFIRMED'):await node.recover(S(token=3))
+        with self.assertRaisesRegex(RuntimeError,'STOP_NOT_CONFIRMED'):await node.recover(PicoIntent(3,'recover'))
         node.stop_request=None;node.confirmed_stop=None
-        with self.assertRaisesRegex(RuntimeError,'STOP_NOT_CONFIRMED'):await node.recover(S(token=4))
+        with self.assertRaisesRegex(RuntimeError,'STOP_NOT_CONFIRMED'):await node.recover(PicoIntent(4,'recover'))
         node.position_ops.recover.assert_awaited_once()
         node.tool_recover_client.call_async.assert_called_once()
+
+    async def test_b_recovery_accepts_residual_arm_speed_without_reporting_rest(self):
+        from types import SimpleNamespace as S
+        from unittest.mock import Mock
+        for velocity,value,allowed in ((.01991,None,True),(.02675,None,True),(.1,None,True),
+                                       (.10001,None,False),(.02675,'prepare',False)):
+            with self.subTest(velocity=velocity,value=value):
+                r=Rig(guided=True,dual=True)
+                r.core.lock('PICO_POSE_INVALID',r.now)
+                r.core.drain();r.complete()
+                r.core.emit('recover',value)
+                [intent]=r.core.drain()
+                node=self.production('recover','feedback')
+                node.control=r.core;node.current=Mock();node.now=lambda:r.now
+                node.lease=node.tool_request=node.tool_goal=node.stop_request=None
+                node.base=node.head=node.position_ops=None
+                node.profile=S(digest='profile',feedback_tolerances={'joint_velocity':.01})
+                node.tool_cfg={'feedback_max_age':.2};node.names=('joint',)
+                node.cfg={'grippers':{side:dict(joint='joint',closed=0.,open=1.,virtual=.5)
+                                      for side in ('left','right')}}
+                node.handoff_complete=True
+                sec=int(r.now)
+                state=S(instance_id='executor',lease_epoch=2,lease_active=False,stop_failures=[],
+                        state='SUCCEEDED',code='POWERED_HOLD',reference=S(name=[]),
+                        joints=S(name=['joint'],velocity=[velocity]),
+                        feedback_stamp=S(sec=sec,nanosec=int((r.now-sec)*1e9)))
+                node.reading=Mock(return_value=(state,{'joint':0.}))
+                if allowed:
+                    await node.recover(intent)
+                    r.core.complete(intent.token,True,now=r.now)
+                    self.assertEqual(r.core.phase,'standby')
+                    self.assertFalse(r.core.feedback.stopped)
+                    self.assertEqual(r.core.drain(),[])
+                else:
+                    with self.assertRaisesRegex(RuntimeError,'PICO_RECOVERY_STOP_NOT_CONFIRMED'):
+                        await node.recover(intent)
+                    self.assertEqual(r.core.phase,'locked')
+                    node.tool_recover_client.call_async.assert_not_called()
 
     async def test_b_restarts_failed_validator_only_and_discards_its_old_results(self):
         from types import SimpleNamespace as S
@@ -842,17 +880,17 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         state=S(instance_id='executor',lease_epoch=2,lease_active=False,state='CANCELED',code='CANCELED',
                 stop_failures=[],reference=S(name=[]),joints=S(name=['joint'],velocity=[0.]))
         node.reading=Mock(return_value=(state,{'joint':0.}));node.stop_request=None;node.position_ops=None
-        node.control=S(update_feedback=Mock(),rest=lambda _:True);node.feedback=Mock()
+        node.control=S(update_feedback=Mock(),ready_to_recover=lambda _:True);node.feedback=Mock()
         old=S(failure='BIMANUAL_WORKER_TIMEOUT',grasp_checkpoint=([.1],[[1]],None),close=Mock())
         node.validator=old;node.validation_cfg={'original':True};node.validation_result=('result',3,'old')
         node.ground_recovery_plan='old'
         factory=Mock(return_value=S(ready=True,failure=''))
         node.recover.__func__.__globals__['BimanualWorker']=factory
-        await node.recover(S(token=1))
+        await node.recover(PicoIntent(1,'recover'))
         old.close.assert_called_once()
         factory.assert_called_once_with(node.validation_cfg,node.profile,preload_path_checks=True,grasp_checkpoint=old.grasp_checkpoint)
         self.assertIsNone(node.validation_result);self.assertIsNone(node.ground_recovery_plan)
-        await node.recover(S(token=2))
+        await node.recover(PicoIntent(2,'recover'))
         self.assertEqual(factory.call_count,1)
 
     async def test_gripper_recovery_settles_a_late_acquisition_without_dropping_live_authority(self):
@@ -895,12 +933,12 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         node.feedback=Mock();node.stop_request=None;node.stop_diagnostic={'old':True}
         node.prepare_hold_reference=AsyncMock(return_value={'session':2,'sequence':268})
         with self.assertRaisesRegex(RuntimeError,'STOP_NOT_CONFIRMED'):
-            await node.recover(S(token=1))
+            await node.recover(PicoIntent(1,'recover'))
         request=node.begin_stop_wait('executor',10,False);request['requested']=9.8
         self.assertIsNone(node.stop_diagnostic)
         await node.stopped(request)
         self.assertEqual(node.confirmed_stop,request);self.assertIsNone(node.stop_request)
-        await node.recover(S(token=1))
+        await node.recover(PicoIntent(1,'recover'))
         self.assertEqual(node.prepare_hold_reference.await_count,2)
         for change in ({'lease_epoch':11},{'lease_active':True},{'stop_failures':['vendor_hold']},
                        {'state':'STOPPING'},{'code':'EMERGENCY_STOP'},{'feedback_stamp':9.7}):
@@ -908,17 +946,17 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 saved={k:getattr(state,k) for k in change}
                 for k,v in change.items():setattr(state,k,v)
                 with self.assertRaisesRegex(RuntimeError,'STOP_NOT_CONFIRMED'):
-                    await node.recover(S(token=2))
+                    await node.recover(PicoIntent(2,'recover'))
                 for k,v in saved.items():setattr(state,k,v)
         node.prepare_hold_reference.side_effect=RuntimeError('SNOWBOT_DRIVE_FAULT')
-        with self.assertRaisesRegex(RuntimeError,'DRIVE_FAULT'):await node.recover(S(token=3))
+        with self.assertRaisesRegex(RuntimeError,'DRIVE_FAULT'):await node.recover(PicoIntent(3,'recover'))
         node.prepare_hold_reference.side_effect=None
         async def owner_changed(*args,**kwargs):
             changed=S(**vars(state));changed.lease_epoch+=1
             node.reading.return_value=(changed,{'joint':0.})
             return {'session':2,'sequence':268}
         node.prepare_hold_reference.side_effect=owner_changed
-        with self.assertRaisesRegex(RuntimeError,'STATE_CHANGED'):await node.recover(S(token=4))
+        with self.assertRaisesRegex(RuntimeError,'STATE_CHANGED'):await node.recover(PicoIntent(4,'recover'))
 
     def test_execution_fault_and_stop_protocol_reach_pico_without_normal_cancel_fault(self):
         from types import SimpleNamespace as S
@@ -964,7 +1002,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         methods=[n for n in node.body if getattr(n,'name','') in names]
         module=ast.Module(body=[ast.ClassDef(name='Actual',bases=[],keywords=[],body=methods,decorator_list=[])],type_ignores=[])
         namespace=dict(json=json,math=__import__('math'),time=S(monotonic=lambda:0.),parameters_for=parameters_for,
-            FLIP_STAGES=FLIP_STAGES,
+            FLIP_STAGES=FLIP_STAGES,PicoFeedback=PicoFeedback,
             temporary_capture_refusal=temporary_capture_refusal,
             seconds=lambda stamp:stamp.sec+stamp.nanosec*1e-9,
             joints_at_rest=lambda joints,names,tol:all(abs(v)<=tol for n,v in zip(joints.name,joints.velocity) if n in names),

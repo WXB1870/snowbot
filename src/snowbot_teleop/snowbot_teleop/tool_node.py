@@ -28,6 +28,8 @@ class SnowbotToolNode(BimanualToolNode):
     def __init__(self):
         super().__init__(gripper_config_loader=lambda config,profile: load_grippers(config,profile,self.runtime_mode),
                          tool_config_loader=load_tool)
+        if self.input_source == 'vr':
+            self.cfg['recovery_velocity_tolerance_rad_s'] = self.runtime_parameters['pico']['recovery_velocity_tolerance_rad_s']
         self.contact_guard = None
         self.contact_latched = False
         config = self.cfg.get('hard_contact', {})

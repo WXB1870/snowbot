@@ -288,7 +288,7 @@ class PicoNode(RuntimeNode):
         if not set(self.profile.limits)<=set(measured):raise RuntimeError('PICO_FEEDBACK_LAYOUT')
         return s,measured
 
-    def feedback(self):
+    def feedback(self, *, for_recovery=False):
         try:
             s,q=self.reading()
             gripper_readings=None
@@ -314,7 +314,10 @@ class PicoNode(RuntimeNode):
                 stopped=False
             pause_confirmed = stopped and s.state=='CANCELED' and s.code=='PAUSE_CONFIRMED'
             measured_rest = stopped and joints_at_rest(s.joints,self.names,self.profile.feedback_tolerances.get('joint_velocity',.01))
-            return PicoFeedback(seconds(s.feedback_stamp),measured_rest,tuple(modes),pause_confirmed=pause_confirmed)
+            recovery_ready = (for_recovery and stopped and joints_at_rest(s.joints,self.names,
+                              parameters_for(self,'pico')['recovery_velocity_tolerance_rad_s']))
+            return PicoFeedback(seconds(s.feedback_stamp),measured_rest,tuple(modes),
+                                pause_confirmed=pause_confirmed,recovery_ready=recovery_ready)
         except RuntimeError as exc:
             return PicoFeedback(0.,False,healthy=False,fault=str(exc))
 
@@ -1372,6 +1375,10 @@ class PicoNode(RuntimeNode):
         if uncertain_tool and request is not None:
             request=dict(request,epoch=scope[1])
         feedback_fault=s.state=='FAILED' and s.code=='DEVICE_FEEDBACK_ERROR'
+        settled_state=s.state in ('READY','CANCELED','SUCCEEDED')
+        standby_recovery=(intent.value is None and pending is None and not uncertain_tool and settled_state)
+        velocity_tolerance=(parameters_for(self,'pico')['recovery_velocity_tolerance_rad_s'] if standby_recovery
+                            else self.profile.feedback_tolerances.get('joint_velocity',.01))
         # An independent gripper stop can leave the arm executor in its initial IDLE state.
         confirmed_idle=(s.state=='IDLE' and s.code=='OK' and self.position_ops is not None and
                         scope is None and pending is None and request is not None and not request['failed'])
@@ -1380,13 +1387,13 @@ class PicoNode(RuntimeNode):
                 lease_active=False,profile_hash=self.profile.digest,
                 simulated=self.simulation,requested=request['requested'],now=self.now(),
                 max_age=self.tool_cfg['feedback_max_age'],
-                at_rest=lambda joints:joints_at_rest(joints,self.names,self.profile.feedback_tolerances.get('joint_velocity',.01)))
+                at_rest=lambda joints:joints_at_rest(joints,self.names,velocity_tolerance))
         else:
-            matches=(not s.lease_active and s.state in ('READY','CANCELED','SUCCEEDED') and
-                     not s.reference.name and joints_at_rest(s.joints,self.names,self.profile.feedback_tolerances.get('joint_velocity',.01)))
+            matches=(not s.lease_active and settled_state and not s.reference.name and
+                     joints_at_rest(s.joints,self.names,velocity_tolerance))
         # Only a completed stop can recover a transient feedback failure. A
         # fresh idle display alone cannot authorize FAILED or erase a barrier.
-        if (not matches or s.state not in ('READY','CANCELED','SUCCEEDED') and
+        if (not matches or not settled_state and
                 not confirmed_idle and
                 not (feedback_fault and request is not None and not request['failed'] and pending is None)):
             raise RuntimeError('PICO_RECOVERY_STOP_NOT_CONFIRMED:'+s.code)
@@ -1417,11 +1424,12 @@ class PicoNode(RuntimeNode):
                 current.instance_id!=s.instance_id or current.lease_epoch!=s.lease_epoch or
                 current.lease_active or current.state!=s.state or current.code!=s.code or
                 current.stop_failures or current.reference.name or
-                not joints_at_rest(current.joints,self.names,self.profile.feedback_tolerances.get('joint_velocity',.01))):
+                not joints_at_rest(current.joints,self.names,velocity_tolerance)):
             raise RuntimeError('PICO_RECOVERY_STATE_CHANGED')
         self.stop_request=None
-        self.control.update_feedback(self.feedback(),self.now())
-        if not self.control.rest(self.now()):
+        self.control.update_feedback(self.feedback(for_recovery=standby_recovery),self.now())
+        ready = self.control.ready_to_recover if standby_recovery else self.control.rest
+        if not ready(self.now()):
             self.stop_request=pending
             raise RuntimeError('PICO_RECOVERY_FEEDBACK_NOT_READY')
         self.lease=None

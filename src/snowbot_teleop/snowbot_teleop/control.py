@@ -46,6 +46,7 @@ class PicoFeedback:
     healthy: bool = True
     fault: str = ''
     pause_confirmed: bool = False
+    recovery_ready: bool = False
 
 
 class PicoControl:
@@ -172,6 +173,10 @@ class PicoControl:
     def rest(self, now):
         f=self.feedback
         return bool(f and f.healthy and f.stopped and 0 <= now-f.stamp <= self.feedback_max_age)
+
+    def ready_to_recover(self, now):
+        f=self.feedback
+        return bool(f and f.healthy and f.recovery_ready and 0 <= now-f.stamp <= self.feedback_max_age)
 
     def prepare_checks(self, now):
         hands={f.side:f for f in self.frames or ()}
@@ -670,7 +675,7 @@ class PicoControl:
                     self.reason='COLLISION_RETURN_BLOCKED:'+(reason or 'STOP_NOT_CONFIRMED')
                 self.a_since=None
                 return True
-            if success and self.rest(now):
+            if success and (self.rest(now) or self.ready_to_recover(now)):
                 self.phase,self.reason='standby','RECOVERED_TO_STANDBY'
                 self.fault_active=False;self.fault_acknowledged_at=now
                 self.stop_failure=self.request_failure=None;self.recovery_required=''
