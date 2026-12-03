@@ -734,9 +734,11 @@ class DeploymentEntryTests(unittest.TestCase):
         import snowbot_bringup.runtime.snowbot_primitive_replay as module
         library = ROOT/'src/snowbot_bringup/config/robots/snowbot'/library_name/'manifest.json'
         args = S(library=library, tool_id=json.loads(library.read_text())['tool_id'],
-                 from_node=None, output_dir=Path('/unused'), execution_mode='impedance')
+                 from_node=None, output_dir=Path('/unused'), execution_mode='impedance', robot_config=None)
         with patch('builtins.input', side_effect=choices) as choose, \
-                patch.object(module, 'replay_action', side_effect=replay) as run, \
+                patch.object(module, 'load_replay_robot', return_value=(object(), {})), \
+                patch.object(module, 'replay_collision_checker'), \
+                patch.object(module, 'replay_action', side_effect=lambda args, parser, **_: replay(args, parser)) as run, \
                 redirect_stdout(StringIO()):
             module.interactive_replay(args, None)
         return choose, run
@@ -771,11 +773,26 @@ class DeploymentEntryTests(unittest.TestCase):
                 expected.append(('ReturnToPrepare', 'Push:start'))
             self.assertEqual(calls, expected + [('Push', prepare)])
 
-    def test_short_push_return_retraces_the_approach_curves_with_the_shovel(self):
+    def test_short_push_has_one_coupled_return_to_prepare_from_either_endpoint(self):
+        from snowbot_teleop.replay import NAMES, plan_from_current
+        library = ROOT/'src/snowbot_bringup/config/robots/snowbot/primitive-library-1450/manifest.json'
+        nodes = json.loads(library.read_text())['nodes']
+        for source in ('Push:start', 'Push:end'):
+            with self.subTest(source=source):
+                plan = plan_from_current(library, 'ReturnToPrepare', dict(zip(NAMES, nodes[source])), hold_s=0.)
+                self.assertEqual(plan.route, ('DirectToPrepare',))
+                knots = plan.trajectory_knots()
+                self.assertEqual(knots[0][1:], (tuple(nodes[source]), (0.,)*16, (0.,)*16))
+                self.assertEqual(knots[-1][1:], (tuple(nodes['A:ready']), (0.,)*16, (0.,)*16))
+                self.assertTrue(all(a[0] < b[0] for a,b in zip(knots, knots[1:])))
+
+    def test_short_push_without_direct_curve_retraces_the_approach(self):
+        from unittest.mock import patch
         from snowbot_teleop.replay import NAMES, load_replay, plan_from_current
         library = ROOT/'src/snowbot_bringup/config/robots/snowbot/primitive-library-1450/manifest.json'
         nodes = json.loads(library.read_text())['nodes']
-        plan = plan_from_current(library, 'ReturnToPrepare', dict(zip(NAMES, nodes['Push:end'])), hold_s=0.)
+        with patch('snowbot_teleop.replay.load_direct_prepare_returns', return_value={}):
+            plan = plan_from_current(library, 'ReturnToPrepare', dict(zip(NAMES, nodes['Push:end'])), hold_s=0.)
         self.assertEqual(plan.route, ('PushReverse', 'BridgeReverse:reverse', 'ReadyToSide:reverse'))
         knots = plan.trajectory_knots()
         for a, b in zip(knots, knots[1:]):

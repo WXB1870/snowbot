@@ -254,6 +254,33 @@ def replay_graph(path, speed, waist_lead_s, hold_s, return_to_prepare=False):
     return manifest, edges, plans
 
 
+@lru_cache(maxsize=8)
+def load_direct_prepare_returns(path):
+    return json.loads(gzip.decompress(path.read_bytes())) if path.is_file() else {}
+
+
+def direct_prepare_return(path, manifest, source, target, speed, waist_lead_s):
+    # These coupled trajectories move the arms and waist on the same clock.
+    if (manifest.get('waist_lead_s', 0.) if waist_lead_s is None else waist_lead_s):
+        return None
+    catalog = Path(path).absolute().parent.parent/'direct-prepare-returns.json.gz'
+    tool = load_direct_prepare_returns(catalog).get(manifest['tool_id'])
+    if tool is None or tool['kinematics'] != manifest['kinematic_sha256']:
+        return None
+    curves = tool['routes'].get(source)
+    if curves is None:
+        return None
+    start = tuple(axis[0] for axis in curves[0][4])
+    goal = tuple(axis[-1] for axis in curves[-1][4])
+    if start != tuple(manifest['nodes'][source]) or goal != tuple(manifest['nodes'][target]):
+        return None
+    end = curves[-1][0] + curves[-1][1]
+    plan = Replay((0., end), (start, goal), NAMES, manifest['tool_id'], tool['kinematics'], speed,
+                  reference_margin_rad=manifest.get('posture_reference_margin_rad', 0.), curves=curves)
+    times = tuple(k*.02 for k in range(round(end/.02))) + (end,)
+    return replace(plan, times=times, points=tuple(plan.sample(t/speed) for t in times))
+
+
 def plan_from_current(path, action, measured, speed=1., waist_lead_s=None, tolerance=.01, *, hold_s=None):
     """Select a route from current measurements over the cached certified graph."""
     import heapq
@@ -277,6 +304,9 @@ def plan_from_current(path, action, measured, speed=1., waist_lead_s=None, toler
     items = manifest.get('transfers', {}) | manifest['actions']
     if action == 'ReturnToPrepare':
         target = manifest['preparation']['goal_node']
+        direct = direct_prepare_return(path, manifest, source, target, speed, waist_lead_s)
+        if direct is not None:
+            return ReplaySequence((direct,), ('DirectToPrepare',), hold_s=hold)
     elif action == 'Home':
         target = manifest['home_node']
     else:
