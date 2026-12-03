@@ -478,7 +478,8 @@ def interactive_replay(args, parser):
     while True:
         options = commands[state]
         prompt = prompts[state]
-        if state in ('ready', 'pushed', 'short_ready', 'short_pushed') and node != manifest['preparation']['goal_node']:
+        push = items['Push']
+        if node in (push['start_node'], push['end_node']) and node != manifest['preparation']['goal_node']:
             options = options | {'5': ('ReturnToPrepare', 'short_ready' if short_mode else 'ready')}
             prompt += '，或输入 5 持铲回到 Prepare'
         try:
@@ -523,7 +524,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--library', type=Path, required=True)
     selection = parser.add_mutually_exclusive_group(required=True)
-    selection.add_argument('--action', choices=('Push', 'SideScoop', 'Flip', 'Home', 'Prepare', 'ReturnToPrepare'))
+    selection.add_argument('--action', choices=('Push', 'SideScoop', 'Flip', 'Home', 'Prepare'))
     selection.add_argument('--interactive', action='store_true', help='Staged replay menu; 4 selects the 145 cm push when available')
     parser.add_argument('--from-node', help='Offline route preview from a certified node; default home node')
     parser.add_argument('--speed', type=float, default=1., help='0 < speed <= 1; scales certified timing')

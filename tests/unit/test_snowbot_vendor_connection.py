@@ -754,7 +754,7 @@ class DeploymentEntryTests(unittest.TestCase):
 
     def test_primitive_menu_scoop_can_return_without_flip_and_failure_never_advances(self):
         calls = []
-        self.primitive_menu(['2','','1','','q'], lambda args, _:calls.append(args.action))
+        self.primitive_menu(['2','','5','1','','q'], lambda args, _:calls.append(args.action))
         self.assertEqual(calls, ['SideScoop','Home','Push','PushReverse'])
         def fail(args, parser):
             raise RuntimeError('STOP_UNCONFIRMED')
