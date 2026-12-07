@@ -37,9 +37,12 @@ class ZedRGB(Node):
             camera = sl.Camera()
             params = sl.InitParameters()
             params.set_from_serial_number(self.serial)
-            if self.preview is not None:
-                params.camera_resolution = sl.RESOLUTION.SVGA
             params.camera_fps = 30
+            if self.preview is not None:
+                # Orin's acquisition latency is lower at 60 Hz, keep both outputs at 30 Hz.
+                params.camera_resolution = sl.RESOLUTION.SVGA
+                params.camera_fps = 60
+                params.grab_compute_capping_fps = 30.
             params.depth_mode = sl.DEPTH_MODE.NONE
             status = camera.open(params)
             if status != sl.ERROR_CODE.SUCCESS:
