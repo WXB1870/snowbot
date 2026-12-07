@@ -47,6 +47,8 @@ class PicoFeedback:
     fault: str = ''
     pause_confirmed: bool = False
     recovery_ready: bool = False
+    # Current paused executor and epoch, with no lease or outstanding handoff.
+    idle_pause_scope: tuple = ()
 
 
 class PicoControl:
@@ -268,19 +270,32 @@ class PicoControl:
               0 <= now-self.stamp <= self.max_age):
             self.phase,self.reason='standby','READY_FOR_OPERATOR'
 
+    def reset_idle_input(self):
+        self.idle_input_lost = True
+        self.previous = None
+        self.armed = [False]*8
+        self.squeeze_released = [False,False]
+        self.a_since = None
+
     def tick(self, now):
-        if self.phase!='checking' and self.source and not 0 <= now-self.stamp <= self.max_age:
+        if self.phase not in ('checking','idle_stop_check') and self.source and not 0 <= now-self.stamp <= self.max_age:
             if (self.guided_loading and self.phase in ('standby','tool_standby','flip_wait','load_check') and
                     not self.pending and (self.pause_ready(now) or self.rest(now))):
                 # There is no active command to cancel. Require a new released
                 # input baseline, while keeping the operator's workflow step.
-                self.idle_input_lost = True
+                self.reset_idle_input()
                 self.flip_step = 0
                 if self.phase=='flip_wait':self.phase,self.reason='tool_standby','FLIP_CANCELED'
-                self.previous = None
-                self.armed = [False]*8
-                self.squeeze_released = [False,False]
-                self.a_since = None
+            elif (self.guided_loading and self.dual_modes and self.phase in ('standby','tool_standby') and
+                  not self.pending and not self.fault_active and self.feedback_fresh(now) and
+                  self.feedback.idle_pause_scope and now-self.stamp>self.max_age and
+                  self.frames and all(f.valid and not (f.stop or f.init or f.buttons or f.virtual_grip or any(f.stick)) and
+                      f.grip<self.settings['grip_release_threshold'] and
+                      f.trigger<self.settings['trigger_release_threshold'] for f in self.frames)):
+                standby=self.phase
+                self.reset_idle_input()
+                self.phase,self.reason,self.changed_at='idle_stop_check','IDLE_INPUT_STOP_CHECK',now
+                self.emit('stop',(standby,self.feedback.idle_pause_scope))
             else:
                 self.lock('PICO_INPUT_TIMEOUT',now)
         if self.phase!='checking' and self.feedback and not 0 <= now-self.feedback.stamp <= self.feedback_max_age:
@@ -724,6 +739,9 @@ class PicoControl:
             self.changed_at=now
             return True
         if operation=='stop':
+            if self.phase=='idle_stop_check':
+                self.phase,self.reason=value[0],'IDLE_INPUT_WAIT'
+                self.reset_idle_input()
             if self.reason=='GRIPPER_CONTROL_EXIT_REQUESTED':
                 self.reason='GRIPPER_CONTROL_EXITED'
             if self.phase=='flipping' and self.reason=='FLIP_WAIT_HOLD':
@@ -841,6 +859,8 @@ class PicoControl:
 
 def loading_guide(view, modes):
     """One operator instruction shared by the headset and computer view."""
+    if view['phase']=='idle_stop_check':
+        return dict(title='待机输入中断，正在确认停稳',detail='请松开手柄，等待复核完成',key='',step='idle_stop_check')
     if view['phase']=='contact_retracting':
         return dict(title='铲头受阻，正在回缩',detail='回缩目标 5 cm，按 Y 可停止',key='Y',step='contact_retracting')
     if view['phase']=='locked' and view['reason']=='SHOVEL_HARD_CONTACT_RETRACTED':

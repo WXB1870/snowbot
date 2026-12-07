@@ -906,6 +906,68 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         node.position_ops.recover.assert_awaited_once()
         node.tool_recover_client.call_async.assert_called_once()
 
+    async def test_idle_input_loss_rechecks_released_pause(self):
+        from types import SimpleNamespace as S
+        from unittest.mock import AsyncMock,Mock
+        for outcome in ('confirmed','epoch_changed','expired','stop_failed','operator_stop','active_lease','held_grip'):
+            with self.subTest(outcome=outcome):
+                rig=Rig(load='held',guided=True,dual=True)
+                core=rig.core
+                core.phase='tool_standby'
+                if outcome=='held_grip':
+                    core.frames=tuple(replace(f,grip=1.) for f in core.frames)
+                rig.now=core.stamp+core.max_age+.003
+                node=self.production('feedback','perform','current')
+                node.control=core;node.now=lambda:rig.now
+                node.simulation=False;node.event=Mock();node.handoff_complete=True
+                node.position_ops=node.base=node.lease=node.tool_goal=node.tool_request=node.stop_request=None
+                node.profile=S(feedback_tolerances={'joint_velocity':.01})
+                node.names=('joint',)
+                node.cfg={'grippers':{side:dict(joint='joint',closed=0.,open=1.,virtual=.5) for side in ('left','right')}}
+                stamp=S(sec=int(rig.now),nanosec=int((rig.now-int(rig.now))*1e9))
+                state=S(instance_id='executor',lease_epoch=12,lease_active=outcome=='active_lease',
+                        state='CANCELED',code='PAUSE_CONFIRMED',reference=S(name=[]),
+                        joints=S(name=['joint'],velocity=[0.]),feedback_stamp=stamp)
+                node.reading=Mock(return_value=(state,{'joint':0.}))
+                node.head=S(writable=True,stopped=Mock(return_value=False))
+                core.update_feedback(node.feedback(),rig.now)
+                core.tick(rig.now)
+                [intent]=core.drain()
+                self.assertEqual(intent.operation,'stop')
+                if outcome in ('active_lease','held_grip'):
+                    self.assertEqual((core.phase,core.reason),('locked','PICO_INPUT_TIMEOUT'))
+                    continue
+                self.assertEqual(core.phase,'idle_stop_check')
+                core.tick(rig.now)
+                self.assertEqual(core.drain(),[])
+                node.confirmed_stop={'deadline':1.}
+                node.cancel_tool=AsyncMock()
+                if outcome=='stop_failed':
+                    node.cancel_tool.side_effect=RuntimeError('PICO_STOP_UNCONFIRMED')
+                async def next_sample():
+                    node.head.stopped.return_value=True
+                    if outcome=='epoch_changed':state.lease_epoch+=1
+                    if outcome=='expired':node.perform.__globals__['time'].monotonic=lambda:1.
+                    if outcome=='operator_stop':
+                        core.ingest(*(replace(f,stop=True,seq=f.seq+1,stamp=rig.now) for f in core.frames),rig.now)
+                node.pause=AsyncMock(side_effect=next_sample)
+                await node.perform(intent)
+                if outcome=='confirmed':
+                    node.cancel_tool.assert_awaited_once()
+                    node.pause.assert_awaited_once()
+                    self.assertEqual((core.phase,core.fault_active,core.idle_input_lost),('tool_standby',False,True))
+                    rig.grips=[1.,1.]
+                    self.assertEqual(rig.step()+rig.step(),[])
+                    rig.grips=[0.,0.];self.assertEqual(rig.step(),[])
+                    rig.grips=[1.,1.]
+                    self.assertEqual([i.operation for i in rig.step()],['follow'])
+                else:
+                    self.assertEqual(core.phase,'locked')
+                    self.assertTrue(core.fault_active)
+                    expected={'epoch_changed':'PICO_IDLE_STOP_AUTHORITY_CHANGED','expired':'PICO_STOP_UNCONFIRMED:IDLE_REST',
+                              'stop_failed':'PICO_STOP_UNCONFIRMED','operator_stop':'PICO_Y_STOP'}
+                    self.assertIn(expected[outcome],core.reason)
+
     async def test_b_recovery_accepts_residual_arm_speed_without_reporting_rest(self):
         from types import SimpleNamespace as S
         from unittest.mock import Mock

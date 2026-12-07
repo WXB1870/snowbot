@@ -319,8 +319,14 @@ class PicoNode(RuntimeNode):
             measured_rest = stopped and joints_at_rest(s.joints,self.names,self.profile.feedback_tolerances.get('joint_velocity',.01))
             recovery_ready = (for_recovery and stopped and joints_at_rest(s.joints,self.names,
                               parameters_for(self,'pico')['recovery_velocity_tolerance_rad_s']))
+            idle_pause_scope=()
+            if (s.state=='CANCELED' and s.code=='PAUSE_CONFIRMED' and not s.reference.name and
+                    not s.lease_active and self.handoff_complete and self.stop_request is None and
+                    self.tool_request is None and self.tool_goal is None and self.lease is None):
+                idle_pause_scope=(s.instance_id,s.lease_epoch)
             return PicoFeedback(seconds(s.feedback_stamp),measured_rest,tuple(modes),
-                                pause_confirmed=pause_confirmed,recovery_ready=recovery_ready)
+                                pause_confirmed=pause_confirmed,recovery_ready=recovery_ready,
+                                idle_pause_scope=idle_pause_scope)
         except RuntimeError as exc:
             return PicoFeedback(0.,False,healthy=False,fault=str(exc))
 
@@ -433,7 +439,7 @@ class PicoNode(RuntimeNode):
             hand_allowed=allowed and (self.control.teleop_mode!='independent_arms' or self.control.squeeze_released[i])
             projected=VRInput(stamp=m.stamp,source_id=m.source_id+':'+self.instance_id,runtime_mode=m.runtime_mode,
                 seq=m.seq,side=m.side,pose=m.pose,grip=m.grip if hand_allowed else 0.,trigger=m.trigger if getattr(self,'independent_grippers',False) or not self.position_contract else 0.,
-                init=False,stop=self.control.phase=='locked' or not self.handoff_complete,valid=m.valid,clutch_seq=m.clutch_seq,
+                init=False,stop=self.control.phase in ('locked','idle_stop_check') or not self.handoff_complete,valid=m.valid,clutch_seq=m.clutch_seq,
                 mapping=PICO_MAPPING,buttons=0 if self.position_contract else m.buttons,
                 button_edges=([0]*6+[int(v) for v in m.button_edges[6:8]] if getattr(self,'independent_grippers',False) else
                               [0]*8 if self.position_contract else m.button_edges),
@@ -449,7 +455,7 @@ class PicoNode(RuntimeNode):
                 # Ordinary arm handoff must not erase independent trigger edges.
                 # Keep the arm stream fenced and all global gripper stops intact.
                 gripper_frame=copy(projected)
-                gripper_frame.stop=(m.stop or self.control.phase in ('checking','locked','flipping','flip_wait','contact_retracting') or
+                gripper_frame.stop=(m.stop or self.control.phase in ('checking','locked','idle_stop_check','flipping','flip_wait','contact_retracting') or
                     self.control.reason=='FLIP_RELEASED' and self.control.pending is not None or
                     self.control.fault_active or bool(self.control.stop_failure or self.control.recovery_required))
                 self.gripper_projected.publish(gripper_frame)
@@ -1502,6 +1508,7 @@ class PicoNode(RuntimeNode):
 
     async def perform(self,intent):
         ok=False;reason='';read_only=False;rejected=False;canceled=False;stopped_failure=False
+        idle_stop_check=intent.operation=='stop' and intent.value is not None
         try:
             if intent.operation=='recover':await self.recover(intent)
             elif (intent.operation not in FLIP_STAGES or not self.handoff_complete or
@@ -1637,6 +1644,23 @@ class PicoNode(RuntimeNode):
                 await self.select_tool_mode(intent)
                 read_only=False
                 await self.follow(intent,confirmed_pause=confirmed_pause)
+            elif idle_stop_check:
+                # cancel_tool() above has already waited for a new stop receipt.
+                # Keep every projection inhibited until the same idle owner and
+                # the auxiliary stop checks agree on fresh feedback.
+                deadline=self.confirmed_stop['deadline']
+                while True:
+                    self.current(intent)
+                    feedback=self.feedback()
+                    if (not feedback.healthy or feedback.idle_pause_scope!=intent.value[1] or
+                            self.control.fault_active):
+                        raise RuntimeError(feedback.fault or 'PICO_IDLE_STOP_AUTHORITY_CHANGED')
+                    now=self.now()
+                    self.control.update_feedback(feedback,now)
+                    if time.monotonic()>=deadline:raise RuntimeError('PICO_STOP_UNCONFIRMED:IDLE_REST')
+                    if self.control.rest(now) or self.control.pause_ready(now):
+                        break
+                    await self.pause()
             elif intent.operation not in ('stop','recover'):raise RuntimeError('PICO_OPERATION_UNSUPPORTED')
             ok=True
         except Superseded:
@@ -1660,7 +1684,7 @@ class PicoNode(RuntimeNode):
                 temporary_capture_refusal(self.tool_result.result().result.code,
                     self.tool_result.result().result.accepted_commands))
             try:
-                if intent.operation!='recover' and not (read_only and intent.operation in FLIP_STAGES):
+                if intent.operation!='recover' and not idle_stop_check and not (read_only and intent.operation in FLIP_STAGES):
                     await self.cancel_tool()
                 rejected=read_only
                 stopped_failure=(capture_not_ready or (intent.operation=='prepare' and
