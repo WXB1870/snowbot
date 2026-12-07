@@ -1,0 +1,19 @@
+[Unit]
+Description=Allow Orin's initial clock step before operator sessions
+Requires=snowbot-ptp.service
+After=snowbot-ptp.service
+Before=snowbot-phc2sys.service systemd-user-sessions.service ssh.service
+RefuseManualStart=yes
+ConditionPathExists=!/run/snowbot-boot-clock-attempted
+
+[Service]
+Type=oneshot
+# Skip late activation if sessions or the regular clock follower already started.
+ExecCondition=/bin/sh -c '! /usr/bin/systemctl is-active --quiet systemd-user-sessions.service ssh.service snowbot-phc2sys.service multi-user.target'
+ExecStartPre=/usr/bin/touch /run/snowbot-boot-clock-attempted
+ExecStart=/usr/bin/python3 /usr/local/lib/snowbot/boot_phc_step.py
+TimeoutStartSec=45s
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
