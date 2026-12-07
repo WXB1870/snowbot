@@ -21,15 +21,16 @@
     "key_file": "/workspace/tls/server.key",
     "single_arm_enabled": false,
     "pico_enabled": true,
-    "recorder_enabled": false,
-    "recording_mode": "off",
+    "recorder_enabled": true,
+    "recording_mode": "normal",
     "description_enabled": false,
     "tool_display_enabled": false,
     "pico_config": "package://snowbot_bringup/config/robots/snowbot/control/teleop_thor.json",
     "base_config": "package://snowbot_bringup/config/robots/snowbot/devices/snowbot_base_orin.json",
     "trajectory_max_velocity": 1.0,
     "trajectory_max_acceleration": 4.5,
-    "trajectory_max_jerk": 259.2
+    "trajectory_max_jerk": 259.2,
+    "output": "/workspace/bindu/log/vr"
   },
   "robot_package": "snowbot_bringup"
 }
