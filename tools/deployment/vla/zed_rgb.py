@@ -8,6 +8,9 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CompressedImage
 
 
+VLA_IMAGE_WIDTH = 320
+
+
 class ZedRGB(Node):
     def __init__(self, serial, preview=None):
         super().__init__('vla_zed_' + str(serial))
@@ -57,6 +60,7 @@ class ZedRGB(Node):
         if self.camera.retrieve_image(self.mat, sl.VIEW.LEFT) != sl.ERROR_CODE.SUCCESS:
             return
         bgra = self.mat.get_data()
+        size = (VLA_IMAGE_WIDTH, round(VLA_IMAGE_WIDTH * bgra.shape[0] / bgra.shape[1]))
         if self.preview is not None:
             # Forward the same left exposure to the existing RTP receiver.
             raw = bgra.tobytes()
@@ -66,12 +70,12 @@ class ZedRGB(Node):
             from io import BytesIO
             from PIL import Image
             encoded = BytesIO()
-            Image.frombytes('RGB', (bgra.shape[1], bgra.shape[0]), raw, 'raw', 'BGRX').save(
-                encoded, format='JPEG', quality=87)
+            rgb = Image.frombytes('RGB', (bgra.shape[1], bgra.shape[0]), raw, 'raw', 'BGRX')
+            rgb.resize(size, Image.LANCZOS).save(encoded, format='JPEG', quality=87)
             jpeg = encoded.getvalue()
         else:
             import cv2
-            bgr = cv2.resize(bgra, (960, round(960*bgra.shape[0]/bgra.shape[1])), interpolation=cv2.INTER_AREA)
+            bgr = cv2.resize(bgra, size, interpolation=cv2.INTER_AREA)
             ok, compressed = cv2.imencode('.jpg', bgr, [cv2.IMWRITE_JPEG_QUALITY, 87])
             if not ok:
                 return
