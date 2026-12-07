@@ -1,7 +1,6 @@
 """Publish the selected ZED left image when the demonstration recorder subscribes."""
 import argparse
 import time
-import cv2
 import pyzed.sl as sl
 import rclpy
 from rclpy.node import Node
@@ -10,9 +9,10 @@ from sensor_msgs.msg import CompressedImage
 
 
 class ZedRGB(Node):
-    def __init__(self, serial):
+    def __init__(self, serial, preview=None):
         super().__init__('vla_zed_' + str(serial))
         self.serial = serial
+        self.preview = preview
         self.publisher = self.create_publisher(CompressedImage, f'/vla/zed_{serial}/jpeg', qos_profile_sensor_data)
         self.camera = None
         self.retry_after = 0.
@@ -26,7 +26,8 @@ class ZedRGB(Node):
             self.camera = None
 
     def tick(self):
-        if self.publisher.get_subscription_count() == 0:
+        recording = self.publisher.get_subscription_count() > 0
+        if self.preview is None and not recording:
             self.close_camera()
             return
         if self.camera is None:
@@ -36,6 +37,8 @@ class ZedRGB(Node):
             camera = sl.Camera()
             params = sl.InitParameters()
             params.set_from_serial_number(self.serial)
+            if self.preview is not None:
+                params.camera_resolution = sl.RESOLUTION.SVGA
             params.camera_fps = 30
             params.depth_mode = sl.DEPTH_MODE.NONE
             status = camera.open(params)
@@ -51,11 +54,26 @@ class ZedRGB(Node):
         if self.camera.retrieve_image(self.mat, sl.VIEW.LEFT) != sl.ERROR_CODE.SUCCESS:
             return
         bgra = self.mat.get_data()
-        bgr = cv2.resize(bgra, (960, round(960*bgra.shape[0]/bgra.shape[1])), interpolation=cv2.INTER_AREA)
-        ok, jpeg = cv2.imencode('.jpg', bgr, [cv2.IMWRITE_JPEG_QUALITY, 87])
-        if not ok:
-            return
-        msg = CompressedImage(format='jpeg', data=jpeg.tobytes())
+        if self.preview is not None:
+            # Forward the same left exposure to the existing RTP receiver.
+            raw = bgra.tobytes()
+            self.preview.send(raw)
+            if not recording:
+                return
+            from io import BytesIO
+            from PIL import Image
+            encoded = BytesIO()
+            Image.frombytes('RGB', (bgra.shape[1], bgra.shape[0]), raw, 'raw', 'BGRX').save(
+                encoded, format='JPEG', quality=87)
+            jpeg = encoded.getvalue()
+        else:
+            import cv2
+            bgr = cv2.resize(bgra, (960, round(960*bgra.shape[0]/bgra.shape[1])), interpolation=cv2.INTER_AREA)
+            ok, compressed = cv2.imencode('.jpg', bgr, [cv2.IMWRITE_JPEG_QUALITY, 87])
+            if not ok:
+                return
+            jpeg = compressed.tobytes()
+        msg = CompressedImage(format='jpeg', data=jpeg)
         msg.header.frame_id = f'zed_{self.serial}_left'
         msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(ns, 10**9)
         self.publisher.publish(msg)
@@ -64,16 +82,26 @@ class ZedRGB(Node):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('serial', type=int)
+    parser.add_argument('--rtp-host')
+    parser.add_argument('--rtp-port', type=int, default=5002)
     args = parser.parse_args()
-    cv2.setNumThreads(1)
+    preview = None
+    if args.rtp_host:
+        from zed_preview import RtpPreview
+        preview = RtpPreview(args.rtp_host, args.rtp_port)
+    else:
+        import cv2
+        cv2.setNumThreads(1)
     rclpy.init()
-    node = ZedRGB(args.serial)
+    node = ZedRGB(args.serial, preview)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
         node.close_camera()
+        if preview is not None:
+            preview.close()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

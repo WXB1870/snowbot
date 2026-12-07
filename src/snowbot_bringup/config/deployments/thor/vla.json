@@ -13,6 +13,11 @@
       "topic": "/vla/zed_56320335/jpeg",
       "frame_id": "zed_56320335_left",
       "source_clock": "ZED TIME_REFERENCE.IMAGE on Thor"
+    },
+    "secondary": {
+      "topic": "/vla/zed_50339002/jpeg",
+      "frame_id": "zed_50339002_left",
+      "source_clock": "ZED TIME_REFERENCE.IMAGE on Orin"
     }
   }
 }

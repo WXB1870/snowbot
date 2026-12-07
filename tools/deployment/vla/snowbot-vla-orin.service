@@ -1,0 +1,14 @@
+[Unit]
+Description=Snowbot shared ZED X Mini RGB and operator RTP publisher
+
+[Service]
+Environment=ROS_DOMAIN_ID=88
+Environment=RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+Environment=FASTDDS_BUILTIN_TRANSPORTS=UDPv4
+Environment=FASTRTPS_DEFAULT_PROFILES_FILE=%h/.local/share/snowbot-vla/orin.xml
+ExecStart=/bin/bash -c 'source /opt/ros/humble/setup.bash && exec /usr/bin/python3 %h/.local/share/snowbot-vla/zed_rgb.py 50339002 --rtp-host 100.69.166.28 --rtp-port 5002'
+Restart=on-failure
+RestartSec=4
+
+[Install]
+WantedBy=default.target
