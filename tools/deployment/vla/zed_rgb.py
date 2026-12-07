@@ -18,7 +18,7 @@ class ZedRGB(Node):
         self.retry_after = 0.
         self.mat = sl.Mat()
         self.runtime = sl.RuntimeParameters()
-        self.create_timer(1/15, self.tick)
+        self.create_timer(1/30, self.tick)
 
     def close_camera(self):
         if self.camera is not None:
