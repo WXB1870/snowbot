@@ -109,6 +109,7 @@ def assemble(context):
         nodes.append(Node(package='bindu_runtime', executable='recorder', namespace=ns,
                           output='screen', parameters=[{**common,
                               'output': LaunchConfiguration('output'),
+                              'vla_config': ParameterValue(value('vla_config', ''), value_type=str),
                               'recording_mode': ParameterValue(LaunchConfiguration('recording_mode'), value_type=str)}]))
     if value('description_enabled').lower() == 'true':
         nodes.append(Node(package='bindu_runtime', executable='description_state', namespace=ns,

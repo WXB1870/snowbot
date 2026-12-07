@@ -1,0 +1,18 @@
+{
+  "instruction": "双手持铲，把面前的雪向前推开。",
+  "groups": [
+    "waist",
+    "left_arm",
+    "right_arm"
+  ],
+  "frequency_hz": 10,
+  "max_observation_age_ms": 120,
+  "max_source_skew_ms": 80,
+  "views": {
+    "primary": {
+      "topic": "/vla/zed_56320335/jpeg",
+      "frame_id": "zed_56320335_left",
+      "source_clock": "ZED TIME_REFERENCE.IMAGE on Thor"
+    }
+  }
+}

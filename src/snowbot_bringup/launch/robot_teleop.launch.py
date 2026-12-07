@@ -13,7 +13,7 @@ def generate_launch_description():
     defaults = {'runtime_mode': 'simulation', 'robot_config': str(share/'config/examples/snowbot/robot_snowbot.json'),
                 'namespace': 'bindu_teleop', 'run_id': uuid.uuid4().hex,
                 'device_backend': '', 'side': 'left', 'tool_input_source': 'tool_pose', 'vr_min_ground_clearance_m': '',
-                'output': '/tmp/bindu-runs', 'recording_mode': 'compact',
+                'output': '/tmp/bindu-runs', 'recording_mode': 'compact', 'vla_config': '',
                 'description_enabled': 'false', 'tool_display_enabled': 'true',
                 'pico_enabled': 'false', 'pico_simulation_demo': 'false', 'pico_config': str(share/'config/examples/snowbot/pico_snowbot_sim.json'),
                 'single_arm_enabled':'true','recorder_enabled':'true',

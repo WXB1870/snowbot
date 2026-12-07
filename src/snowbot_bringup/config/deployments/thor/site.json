@@ -30,7 +30,8 @@
     "trajectory_max_velocity": 1.0,
     "trajectory_max_acceleration": 4.5,
     "trajectory_max_jerk": 259.2,
-    "output": "/workspace/bindu/log/vr"
+    "output": "/workspace/bindu/log/vr",
+    "vla_config": "package://snowbot_bringup/config/deployments/thor/vla.json"
   },
   "robot_package": "snowbot_bringup"
 }
