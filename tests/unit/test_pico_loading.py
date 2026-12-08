@@ -28,7 +28,7 @@ class DirectGripperTests(unittest.TestCase):
                 self.assertEqual(r.core.reason,reason)
                 for _ in range(3):self.assertFalse(r.step())  # Held A cannot restart.
                 if retry:
-                    self.assertEqual(r.core.snapshot(r.now)['operator_guide']['title'],'未到准备位，已停稳待命')
+                    self.assertEqual(r.core.snapshot(r.now)['operator_guide']['title'],'未确认到位，已停稳待命')
                     r.buttons[1]=0;r.step();r.grips=[1.,0.]
                     self.assertEqual(r.step()[-1].operation,'follow')
 

@@ -8,7 +8,10 @@ from pathlib import Path
 import numpy as np
 from bindu_contracts.teleoperation import VRFrame
 from bindu_teleoperation.vr.receiver import decode_controller, ButtonCounters
-from snowbot_teleop.control import PicoControl, PicoFeedback, PicoIntent, FLIP_STAGES, PICO_MAPPING, temporary_capture_refusal
+from snowbot_teleop.control import (
+    PicoControl, PicoFeedback, PicoIntent, FLIP_STAGES, PICO_MAPPING, recoverable_motion_failure,
+    temporary_capture_refusal,
+)
 from bindu_teleoperation.bimanual_session import BimanualSession
 
 
@@ -174,8 +177,9 @@ class LiftRecoveryTests(unittest.TestCase):
                 rig.core.drain()
                 rig.grips[hand]=0.
                 [effect]=rig.step()
-                self.assertEqual(effect.operation,'stop')
+                self.assertEqual((effect.operation,effect.value),('stop','lift_overload'))
                 self.assertEqual(rig.core.reason,'SHOVEL_LIFT_RECOVERY_OPERATOR_INTERRUPTED')
+                self.assertFalse(rig.core.fault_active)
 
     def test_dump_projection_in_model_and_verified_odometry_frames(self):
         from snowbot_teleop.compact_flip import dump_ground_projection
@@ -189,6 +193,73 @@ class LiftRecoveryTests(unittest.TestCase):
 
 
 class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_recoverable_action_failure_waits_for_rest_without_locking_the_mode(self):
+        from types import SimpleNamespace as S
+        from unittest.mock import AsyncMock, Mock
+
+        overload='SHOVEL_LIFT_RETRY_OVERLOADED'
+        for operation,code,outcome in (
+                ('lift_overload',overload,'rest'),
+                ('lift_overload',overload+':STOP_UNCONFIRMED','unsafe'),
+                ('lift_overload',overload,'scope_changed'),
+                ('lift_overload',overload,'deadline'),
+                ('lift_overload','SHOVEL_LIFT_RETREAT_ODOMETRY_UNAVAILABLE','rest'),
+                ('prepare','REPLAY_ARRIVAL_UNCONFIRMED','rest'),
+                ('flip_dump','PICO_ACTUATOR_FEEDBACK_TIMEOUT:joint:error_rad=.05','rest'),
+                ('stop',None,'rest')):
+            with self.subTest(operation=operation,code=code,outcome=outcome):
+                rig=Rig(guided=True,dual=True)
+                rig.core.teleop_mode='bimanual_tool'
+                rig.core.flip_enabled=True
+                if operation=='lift_overload':rig.grips=[1.,1.];rig.step()
+                if operation=='prepare':rig.buttons[1]=1;rig.step()
+                rig.core.phase={'lift_overload':'lift_overload','prepare':'preparing',
+                                'flip_dump':'flipping','stop':'tool_standby'}[operation]
+                rig.core.reason='FLIP_DUMP' if operation=='flip_dump' else 'OPERATION_TEST'
+                intent=rig.core.emit(operation,'lift_overload' if operation=='stop' else None)
+                rig.core.drain()
+                node=self.production('perform','current','wait_operation_rest')
+                node.perform.__func__.__globals__['time']=S(monotonic=lambda:rig.now)
+                node.control=rig.core;node.event=Mock();node.position_contract=True
+                node.execution_mode='position';node.simulation=False;node.handoff_complete=True
+                node.stop_request=node.tool_request=node.lease=None
+                node.state=S(instance_id='executor',lease_epoch=4,lease_active=False)
+                node.reading=lambda:(node.state,{'joint':0.})
+                node.feedback=lambda:rig.core.feedback;node.now=lambda:rig.now
+                rig.stopped=False;rig.step()
+                evidence=dict(instance_id='executor',epoch=4,deadline=rig.now+.05)
+                async def cancel():node.confirmed_stop=evidence
+                node.cancel_tool=AsyncMock(side_effect=cancel)
+                node.prepare_held_tool=AsyncMock(return_value=())
+                failure=RuntimeError(code)
+                node.retry_overloaded_lift=AsyncMock(side_effect=failure)
+                node.execute_held_prepare=AsyncMock(side_effect=failure)
+                node.move=AsyncMock(side_effect=failure)
+
+                async def plan(*args):
+                    node.flip_paths={'flip_dump':S(names=('joint',),points=((0.,),),duration=1.)}
+
+                async def pause():
+                    self.assertIs(rig.core.pending,intent)
+                    if outcome=='scope_changed':node.state.lease_epoch+=1
+                    elif outcome=='rest':rig.stopped=True
+                    rig.step()
+
+                node.plan_compact_flip=AsyncMock(side_effect=plan)
+                node.pause=AsyncMock(side_effect=pause)
+                await node.perform(intent)
+                self.assertEqual(rig.core.phase,('tool_standby' if operation=='stop' else 'standby')
+                                 if outcome=='rest' else 'locked')
+                self.assertEqual(rig.core.fault_active,outcome!='rest')
+                self.assertEqual(rig.core.teleop_mode,'bimanual_tool')
+                if outcome=='rest':
+                    node.pause.assert_awaited_once()
+                    rig.buttons[1]=0;rig.grips=[0.,0.];self.assertEqual(rig.step(),[])
+                    rig.grips=[1.,1.]
+                    self.assertEqual([effect.operation for effect in rig.step()],['follow'])
+                else:
+                    self.assertIn('STOP_UNCONFIRMED',rig.core.reason)
+
     async def test_a_held_return_never_falls_back_to_unconstrained_path(self):
         from types import SimpleNamespace as S
         from unittest.mock import AsyncMock, Mock
@@ -210,6 +281,26 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 node.prepare_held_tool.assert_awaited_once()
                 node.validate_prepare.assert_not_called()
                 self.assertFalse(node.control.complete.call_args.args[1])
+
+    async def test_held_a_result_distinguishes_arrival_failure_from_unknown_stop(self):
+        from types import SimpleNamespace as S
+        from unittest.mock import AsyncMock, Mock
+
+        for stopped in (False,True):
+            with self.subTest(stopped=stopped):
+                node=self.production('stream_held_prepare')
+                node.stream_held_prepare.__func__.__globals__['ControlExecution']=S(Request=S)
+                node.state=S(instance_id='executor',lease_epoch=3,lease_active=False)
+                node.reading=lambda:(node.state,{})
+                node.current=Mock()
+                status=dict(final=True,completed=False,stop_confirmed=stopped,measured_arrival_confirmed=False,
+                            error='REPLAY_ARRIVAL_UNCONFIRMED')
+                node.stop_client=S(call_async=Mock(return_value=S(ok=True,code=json.dumps(status))))
+                node.wait=AsyncMock(side_effect=lambda reply:reply)
+                with self.assertRaisesRegex(RuntimeError,'^REPLAY_ARRIVAL_UNCONFIRMED$' if stopped else
+                                            '^PICO_STOP_UNCONFIRMED:HELD_PREPARE_RESULT$'):
+                    await node.stream_held_prepare(PicoIntent(1,'prepare'),{},'replay','executor',
+                                                   S(epoch=2,lease_id='lease'),5.,{'start_lead_s':.1})
 
     async def test_held_a_resets_teleop_grasp_before_streaming(self):
         import uuid
@@ -1397,6 +1488,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         module=ast.Module(body=[ast.ClassDef(name='Actual',bases=[],keywords=[],body=methods,decorator_list=[])],type_ignores=[])
         namespace=dict(json=json,math=__import__('math'),time=S(monotonic=lambda:0.),parameters_for=parameters_for,
             FLIP_STAGES=FLIP_STAGES,PicoFeedback=PicoFeedback,
+            recoverable_motion_failure=recoverable_motion_failure,
             temporary_capture_refusal=temporary_capture_refusal,lift_retry_nonce=lift_retry_nonce,
             seconds=lambda stamp:stamp.sec+stamp.nanosec*1e-9,
             joints_at_rest=lambda joints,names,tol:all(abs(v)<=tol for n,v in zip(joints.name,joints.velocity) if n in names),

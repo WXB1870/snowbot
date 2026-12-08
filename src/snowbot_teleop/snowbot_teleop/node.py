@@ -21,7 +21,9 @@ from std_srvs.srv import Trigger, SetBool
 from trajectory_msgs.msg import JointTrajectoryPoint
 from builtin_interfaces.msg import Duration
 from bindu_contracts.teleoperation import VRFrame, load_tool_config
-from snowbot_teleop.control import PicoControl, PicoFeedback, FLIP_STAGES, PICO_MAPPING, temporary_capture_refusal
+from snowbot_teleop.control import (
+    PicoControl, PicoFeedback, FLIP_STAGES, PICO_MAPPING, recoverable_motion_failure, temporary_capture_refusal,
+)
 from snowbot_teleop.hard_contact import BaseRetreat, LIFT_RETRIED, RETRACTING, lift_retry_nonce
 from bindu_kinematics.bimanual_worker import BimanualWorker
 from bindu_interfaces.msg import VRInput, ExecutionState, MotionCommand, TeleopModeState, RecorderHealth, RuntimeEvent
@@ -637,6 +639,22 @@ class PicoNode(RuntimeNode):
         self.tool_goal=self.tool_result=None;self.tool_phase='inactive'
         self.tool_request=None
 
+    async def wait_operation_rest(self,intent):
+        """Use the existing stop deadline to check all writable resources at rest."""
+        request=self.confirmed_stop
+        while True:
+            self.current(intent)
+            s=self.state
+            if (not request or request is not self.confirmed_stop or s is None or s.lease_active or
+                    (s.instance_id,s.lease_epoch)!=(request['instance_id'],request['epoch'])):
+                raise RuntimeError('PICO_STOP_UNCONFIRMED:OPERATION_SCOPE_CHANGED')
+            if time.monotonic()>=request['deadline']:
+                raise RuntimeError('PICO_STOP_UNCONFIRMED:OPERATION_REST')
+            now=self.now()
+            self.control.update_feedback(self.feedback(),now)
+            if self.control.rest(now):return
+            await self.pause()
+
     async def release_lease(self):
         if self.lease is None:return
         if self.stop_request is not None:
@@ -877,8 +895,9 @@ class PicoNode(RuntimeNode):
                 if not result['final']:
                     await self.pause()
                     continue
-                if not (result['completed'] and result['stop_confirmed'] and
-                        result['measured_arrival_confirmed']):
+                if not result['stop_confirmed']:
+                    raise RuntimeError('PICO_STOP_UNCONFIRMED:HELD_PREPARE_RESULT')
+                if not (result['completed'] and result['measured_arrival_confirmed']):
                     raise RuntimeError(result.get('error') or 'PREPARE_HELD_ARRIVAL_UNCONFIRMED')
                 if check_pending:await self.held_prepare_validation(intent,now+self.tool_cfg['feedback_max_age'])
                 _,measured=self.reading()
@@ -1772,7 +1791,8 @@ class PicoNode(RuntimeNode):
 
     async def perform(self,intent):
         ok=False;reason='';read_only=False;rejected=False;canceled=False;stopped_failure=False
-        idle_stop_check=intent.operation=='stop' and intent.value is not None
+        lift_stop=intent.operation=='stop' and intent.value=='lift_overload'
+        idle_stop_check=intent.operation=='stop' and intent.value is not None and not lift_stop
         try:
             if intent.operation=='recover':await self.recover(intent)
             elif (intent.operation not in FLIP_STAGES or not self.handoff_complete or
@@ -1881,6 +1901,8 @@ class PicoNode(RuntimeNode):
                 await self.ground_recovery(intent)
             elif intent.operation=='lift_overload':
                 await self.retry_overloaded_lift(intent)
+            elif lift_stop:
+                await self.wait_operation_rest(intent)
             elif intent.operation=='manual_grippers':
                 if (not self.position_ops or self.control.phase!='gripper_control' or
                         not self.control.frames or any(f.grip>=parameters_for(self,'pico')['grip_release_threshold'] for f in self.control.frames)):
@@ -1966,11 +1988,15 @@ class PicoNode(RuntimeNode):
                 temporary_capture_refusal(self.tool_result.result().result.code,
                     self.tool_result.result().result.accepted_commands))
             try:
-                if intent.operation!='recover' and not idle_stop_check and not (read_only and intent.operation in FLIP_STAGES):
+                if (intent.operation!='recover' and not (idle_stop_check or lift_stop) and
+                        not (read_only and intent.operation in FLIP_STAGES)):
                     await self.cancel_tool()
+                if recoverable_motion_failure(intent.operation,reason):
+                    await self.wait_operation_rest(intent)
+                    stopped_failure=True
+                else:
+                    stopped_failure=capture_not_ready
                 rejected=read_only
-                stopped_failure=(capture_not_ready or (intent.operation=='prepare' and
-                    reason.startswith('RuntimeError:PICO_ACTUATOR_FEEDBACK_TIMEOUT:')))
             except Exception as stop_error:reason+=':'+type(stop_error).__name__+':'+str(stop_error)
         if ok and intent.operation=='manual_grippers':
             # The release barrier has just observed fresh device hold. Read it

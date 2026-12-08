@@ -31,6 +31,22 @@ def temporary_capture_refusal(code, accepted_commands):
             type(proof.get('epoch')) is int and proof['epoch'] >= 0)
 
 
+def recoverable_motion_failure(operation, reason):
+    """These action failures can return to standby after a confirmed stop."""
+    if not reason.startswith('RuntimeError:') or 'STOP_UNCONFIRMED' in reason:
+        return False
+    code=reason.removeprefix('RuntimeError:')
+    if operation=='lift_overload':
+        return code in ('SHOVEL_LIFT_RETRY_OVERLOADED','SHOVEL_LIFT_RETREAT_TIMEOUT',
+                        'SHOVEL_LIFT_RETREAT_ODOMETRY_UNAVAILABLE','SHOVEL_LIFT_RETREAT_OUT_OF_BOUNDS',
+                        'SHOVEL_LIFT_RETREAT_BASE_UNVERIFIED','SHOVEL_LIFT_RETREAT_REQUIRES_STOPPED_BASE')
+    if operation=='prepare' and code in ('REPLAY_ARRIVAL_UNCONFIRMED','PREPARE_HELD_ARRIVAL_UNCONFIRMED',
+                                         'PICO_GRIPPER_OPERATION_FAILED:left:POSITION_TIMEOUT',
+                                         'PICO_GRIPPER_OPERATION_FAILED:right:POSITION_TIMEOUT'):
+        return True
+    return operation in ('prepare',*FLIP_STAGES) and code.startswith('PICO_ACTUATOR_FEEDBACK_TIMEOUT:')
+
+
 @dataclass(frozen=True)
 class PicoIntent:
     token: int
@@ -515,7 +531,9 @@ class PicoControl:
             return
         if self.phase=='lift_overload':
             if not squeeze or any(clutch_changed) or any(states[i] for i in (3, 4, 5, 7)):
-                self.lock('SHOVEL_LIFT_RECOVERY_OPERATOR_INTERRUPTED',now)
+                self.phase,self.reason='tool_standby','SHOVEL_LIFT_RECOVERY_OPERATOR_INTERRUPTED'
+                self.squeeze_released=[False,False]
+                self.emit('stop','lift_overload')
             elif flip_pressed:
                 self.flip_takeover_grips=[True,True]
                 self.flip_queued=True
@@ -759,16 +777,14 @@ class PicoControl:
                 self.phase,self.reason='locked','COLLISION_RETURN_BLOCKED:'+reason
                 self.changed_at=now
                 return True
-            # Only the backend can attest either a read-only rejection or a
-            # completed stop after an arrival timeout. Neither means arrival.
-            arrival_failure=(stopped_failure and operation=='prepare' and
-                             reason.startswith('RuntimeError:PICO_ACTUATOR_FEEDBACK_TIMEOUT:'))
+            # A stopped failure still needs current feedback before re-engagement.
+            settled_failure=stopped_failure and recoverable_motion_failure(operation,reason)
             capture_failure=(stopped_failure and operation=='follow' and not self.fault_active and
                              reason.startswith('RuntimeError:') and
                              temporary_capture_refusal(reason[len('RuntimeError:'):], 0))
             ready_to_retry=(capture_failure and self.pause_ready(now) or
-                ((rejected or arrival_failure) and self.guided_loading or capture_failure) and self.rest(now))
-            retry=ready_to_retry and self.frames and 0<=now-self.stamp<=self.max_age
+                (settled_failure or rejected and self.guided_loading or capture_failure) and self.rest(now))
+            retry=not self.fault_active and ready_to_retry and self.frames and 0<=now-self.stamp<=self.max_age
             if not retry:
                 self.ground_recovery_since=None;self.armed[0]=False
                 self.record_fault(reason or 'PICO_OPERATION_FAILED', now,
@@ -987,9 +1003,12 @@ def loading_guide(view, modes):
         reason=view.get('reason','')
         if reason=='GRIPPER_CONTROL_EXIT_REQUESTED':
             return dict(title='正在退出夹爪开合',detail='等待夹爪停止确认；保持双侧握松开',key='',step='gripper_stop')
-        if reason.startswith('RuntimeError:PICO_ACTUATOR_FEEDBACK_TIMEOUT:'):
-            return dict(title='未到准备位，已停稳待命',
-                        detail='松开 A 和双侧握后，可从当前位置重新接管；未确认到位，具体误差见电脑端',key='握',step='retry')
+        if reason=='RuntimeError:SHOVEL_LIFT_RETRY_OVERLOADED':
+            return dict(title='重抬仍过载，已停稳待命',detail='不再自动重抬，松开双侧握后可重新接管',key='握',step='retry')
+        if (reason.startswith('RuntimeError:PICO_ACTUATOR_FEEDBACK_TIMEOUT:') or
+                reason in ('RuntimeError:REPLAY_ARRIVAL_UNCONFIRMED','RuntimeError:PREPARE_HELD_ARRIVAL_UNCONFIRMED')):
+            return dict(title='未确认到位，已停稳待命',
+                        detail='松开按键和双侧握后可从当前位置重新接管，具体误差见电脑端',key='握',step='retry')
         if reason=='PREPARE_HOLD_AFTER_GRIPPER_STOP':
             return dict(title='夹爪已停稳，继续按住 A 回位',detail='正在重新计长按时间；松开 A 可取消',key='A',step='prepare_wait')
         if reason=='GRIPPER_REQUIRES_STOP_AND_RELEASED_SQUEEZE':
