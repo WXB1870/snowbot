@@ -1786,6 +1786,9 @@ class PicoNode(RuntimeNode):
                 self.flip_paths=None
             if intent.operation in FLIP_STAGES:
                 early_flip=intent.operation==FLIP_STAGES[0] and self.control.early_flip_prepare
+                if not early_flip and self.control.reason=='FLIP_WAIT_HOLD':
+                    await self.wait_flip_start(intent)
+                    self.control.reason=intent.operation.upper()
                 state,measured=self.reading()
                 identity=(state.instance_id,state.lease_epoch)
                 if intent.operation==FLIP_STAGES[0]:

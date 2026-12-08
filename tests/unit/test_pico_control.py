@@ -277,25 +277,111 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(dump.operation,'flip_dump')
                 self.assertEqual(rig.step(),[])
 
+    def test_x_takes_over_from_following_without_releasing_existing_grips(self):
+        rig=Rig(guided=True,dual=True)
+        rig.core.teleop_mode='bimanual_tool'
+        rig.core.flip_enabled=True
+        rig.grips=[1.,1.];rig.step();rig.complete();rig.stopped=False
+        dump,=rig.click(0,0)
+        self.assertEqual((dump.operation,rig.core.phase),('flip_dump','flipping'))
+        self.assertEqual(rig.step(),[])
+        rig.grips=[0.,1.]
+        self.assertEqual(rig.step(),[])
+        rig.grips=[1.,1.]
+        stop,=rig.step()
+        self.assertEqual(stop.operation,'stop')
+        self.assertFalse(rig.core.complete(dump.token,True,now=rig.now))
+
+    def test_second_x_during_dump_queues_one_return_and_stop_discards_it(self):
+        for outcome in ('complete','cancel','fail'):
+            with self.subTest(outcome=outcome):
+                rig=Rig(guided=True,dual=True)
+                rig.core.teleop_mode='bimanual_tool'
+                rig.core.flip_enabled=True
+                dump,=rig.click(0,0)
+                for _ in range(2):self.assertEqual(rig.click(0,0),[])
+                self.assertTrue(rig.core.snapshot(rig.now)['flip_queued'])
+                self.assertIs(rig.core.pending,dump)
+                if outcome=='cancel':
+                    self.assertEqual(rig.click(0,1)[0].operation,'stop')
+                    self.assertFalse(rig.core.complete(dump.token,True,now=rig.now))
+                    rig.complete()
+                elif outcome=='fail':rig.complete(False,'FLIP_PRECHECK:COLLISION')
+                else:
+                    rig.complete()
+                    returned,=rig.step()
+                    self.assertEqual(returned.operation,'flip_return')
+                    rig.complete()
+                self.assertEqual(rig.step(),[])
+                self.assertFalse(rig.core.flip_queued)
+
+    def test_x_queued_during_held_a_runs_only_after_success(self):
+        for outcome in ('complete','release','stale'):
+            with self.subTest(outcome=outcome):
+                rig=Rig(guided=True,dual=True)
+                rig.core.teleop_mode='bimanual_tool'
+                rig.core.flip_enabled=True
+                rig.buttons[1]=1
+                for _ in range(55):rig.step()
+                prep=rig.core.pending
+                self.assertEqual(prep.operation,'prepare')
+                self.assertEqual(rig.click(0,0),[])
+                self.assertTrue(rig.core.flip_queued)
+                if outcome=='release':
+                    rig.buttons[1]=0
+                    self.assertEqual(rig.step()[0].operation,'stop')
+                    rig.complete()
+                elif outcome=='stale':
+                    rig.now+=rig.core.max_age+.1
+                    rig.complete()
+                else:
+                    rig.complete()
+                    self.assertEqual(rig.step()[0].operation,'flip_dump')
+                    self.assertEqual(rig.step(),[])
+                    rig.buttons[1]=0;rig.step()
+                    self.assertEqual(rig.click(1,0)[0].operation,'stop')
+                    rig.complete()
+                self.assertFalse(rig.core.flip_queued)
+                self.assertIsNone(rig.core.pending)
+
+    def test_x_queued_during_overload_recovery_requires_success(self):
+        for recovered in (True,False):
+            with self.subTest(recovered=recovered):
+                rig=Rig(guided=True,dual=True)
+                rig.core.teleop_mode='bimanual_tool';rig.core.flip_enabled=True
+                rig.grips=[1.,1.];rig.step()
+                rig.core.phase='lift_overload';rig.core.emit('lift_overload','retry')
+                rig.core.drain()
+                self.assertEqual(rig.click(0,0),[])
+                self.assertTrue(rig.core.flip_queued)
+                rig.complete(recovered,'SHOVEL_LIFT_RETRY_FAILED' if not recovered else '')
+                self.assertEqual([intent.operation for intent in rig.step()],['flip_dump'] if recovered else [])
+                self.assertEqual(rig.step(),[])
+                self.assertFalse(rig.core.flip_queued)
+
     async def test_early_flip_plans_while_moving_and_revalidates_before_move(self):
         from types import SimpleNamespace as S
         from unittest.mock import AsyncMock, Mock
         from snowbot_teleop.replay import NAMES
 
-        for outcome in ('move','grip','y','fault','late_plan'):
+        for outcome in ('move','takeover','position','grip','y','fault','late_plan'):
             with self.subTest(outcome=outcome):
                 rig=Rig(guided=True,dual=True)
                 rig.core.teleop_mode='bimanual_tool'
-                rig.core.flip_enabled=rig.core.early_flip_prepare=True
+                rig.core.flip_enabled=True
+                rig.core.early_flip_prepare=outcome!='position'
+                takeover=outcome in ('takeover','position')
+                if takeover:
+                    rig.grips=[1.,1.];rig.step();rig.complete()
                 rig.stopped=False
                 intent,=rig.click(0,0)
                 self.assertEqual(rig.core.reason,'FLIP_WAIT_HOLD')
                 node=self.production('perform','current','wait_flip_start','prepare_hold_reference')
                 node.control=rig.core
-                node.execution_mode='impedance'
+                node.execution_mode='position' if outcome=='position' else 'impedance'
                 node.simulation=False
                 node.names=NAMES
-                node.handoff_complete=True
+                node.handoff_complete=not takeover
                 node.lease=node.stop_request=node.tool_request=None
                 node.profile=S(stop_timeout=5.,digest='profile',limits=dict.fromkeys(NAMES,(-1.,1.)))
                 node.runtime_parameters={'execution':{'held_reference_velocity_tolerance_rad_s':.005}}
@@ -316,9 +402,15 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     side_effect=lambda _:S(success=True,message=json.dumps(dict(hold,stamp=rig.now)))))
                 node.wait=AsyncMock(side_effect=lambda reply:reply)
                 async def plan(_, start):
-                    self.assertEqual(rig.core.reason,'FLIP_PLANNING')
-                    self.assertFalse(node.feedback().stopped)
-                    self.assertEqual(start,dict(positions,head_joint_1=0.))
+                    if takeover:node.cancel_tool.assert_awaited_once()
+                    if outcome=='position':
+                        self.assertEqual(rig.core.reason,'FLIP_DUMP')
+                        self.assertTrue(node.feedback().stopped)
+                        self.assertEqual(start,dict(positions,head_joint_1=.1))
+                    else:
+                        self.assertEqual(rig.core.reason,'FLIP_PLANNING')
+                        self.assertFalse(node.feedback().stopped)
+                        self.assertEqual(start,dict(positions,head_joint_1=0.))
                     if outcome=='late_plan':rig.click(0,1)
                     node.flip_paths={'flip_dump':S(names=NAMES,points=((0.,)*len(NAMES),),duration=1.)}
                 node.plan_compact_flip=AsyncMock(side_effect=plan)
@@ -334,18 +426,19 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         rig.stopped=True;rig.step()
                         node.state.joints.velocity=[0.]*len(NAMES)
+                        if outcome=='position':measured['head_joint_1']=.1
                 node.pause=AsyncMock(side_effect=pause)
                 await node.perform(intent)
                 node.plan_compact_flip.assert_awaited_once()
-                if outcome=='move':
+                if outcome in ('move','takeover','position'):
                     node.move.assert_awaited_once()
-                    self.assertEqual(node.move.await_args.kwargs['flip_start'],measured)
+                    self.assertEqual(node.move.await_args.kwargs['flip_start'],None if outcome=='position' else measured)
                     self.assertEqual(rig.core.reason,'FLIP_DUMPED')
                 else:
                     node.move.assert_not_awaited()
                     self.assertIsNone(node.flip_paths)
                 if outcome=='late_plan':self.assertEqual(rig.core.reason,'PICO_Y_STOP')
-                node.prepare_hold_client.call_async.assert_called_once()
+                self.assertEqual(node.prepare_hold_client.call_async.call_count,0 if outcome=='position' else 1)
 
     async def test_early_flip_rechecks_hold_and_start_after_acquiring_lease(self):
         from types import SimpleNamespace as S
@@ -443,7 +536,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(failure_point=failure_point):
                 rig=Rig(guided=True,dual=True)
                 rig.core.teleop_mode='bimanual_tool';rig.core.flip_enabled=True
-                node=self.production('perform','plan_compact_flip','local_compact_flip')
+                node=self.production('perform','plan_compact_flip','local_compact_flip','flip_planner')
                 node.compute_command=None
                 node.control=rig.core;node.now=lambda:rig.now;node.feedback=lambda:rig.core.feedback
                 node.current=Mock();node.event=Mock();node.move=AsyncMock()
@@ -451,7 +544,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 node.stop_request=node.tool_request=node.lease=None
                 node.state=S(instance_id='executor',lease_epoch=2)
                 node.reading=Mock(return_value=(node.state,{'joint':0.}))
-                node.flip_settings='fixture';node.tool_cfg={};node.profile=object();node.names=('joint',)
+                node.flip_settings='fixture';node.tool_cfg={'urdf':'fixture.urdf'};node.profile=object();node.names=('joint',)
                 node.runtime_parameters={'pico':{'validation_worker_timeout_s':30.}}
                 broken=Mock()
                 error=BrokenProcessPool('planner child exited')
