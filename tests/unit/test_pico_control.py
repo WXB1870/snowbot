@@ -199,7 +199,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 node.position_contract=True
                 node.simulation=False
                 node.control=S(load=load,teleop_mode=mode,complete=Mock(),update_feedback=Mock())
-                node.prepare_held_tool=AsyncMock(side_effect=RuntimeError('PREPARE_TOOL_COUPLING'))
+                node.prepare_held_tool=AsyncMock(side_effect=RuntimeError('PREPARE_HELD_PAN_GROUND_CLEARANCE'))
                 node.validate_prepare=AsyncMock()
                 node.cancel_tool=AsyncMock()
                 node.current=Mock()
