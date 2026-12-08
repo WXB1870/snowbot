@@ -14,6 +14,25 @@ TIMING = dict(period_s=.02, command_ttl_s=.25, renewal_period_s=.5, rpc_timeout_
 
 
 class HeldPrepareTimingTests(unittest.TestCase):
+    def test_small_spline_overshoot_is_repaired_within_joint_limit(self):
+        from bindu_contracts.profile import Profile
+        from bindu_contracts.resources import package_share
+        from bindu_kinematics.bimanual import time_loaded_prepare
+        from snowbot_teleop.replay import check_held_prepare_dynamics
+
+        config=package_share('snowbot_bringup')/'config/robots/snowbot/model'
+        profile=Profile.load(config/'snowbot_real_position.json')
+        names=('arm_r_joint_2',)
+        waypoints=[[-.65],[-.005],[0.],[-.3]]
+        caps=[[1.],[4.5],[162.]]
+        unbounded,_=time_loaded_prepare(waypoints,caps,5.)
+        with self.assertRaisesRegex(ValueError,'INVALID_PREPARED_CURVE'):
+            check_held_prepare_dynamics(profile,names,unbounded,caps)
+        bounded,samples=time_loaded_prepare(waypoints,caps,5.,[profile.limits[names[0]]])
+        check_held_prepare_dynamics(profile,names,bounded,caps)
+        self.assertLessEqual(float(samples.max()),0.)
+        self.assertEqual(bounded[-1][1],waypoints[-1])
+
     def test_five_second_curve_keeps_moving_through_intermediate_points(self):
         from bindu_contracts.profile import Profile
         from bindu_contracts.resources import package_share
