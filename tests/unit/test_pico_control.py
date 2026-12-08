@@ -9,7 +9,7 @@ import numpy as np
 from bindu_contracts.teleoperation import VRFrame
 from bindu_teleoperation.vr.receiver import decode_controller, ButtonCounters
 from snowbot_teleop.control import (
-    PicoControl, PicoFeedback, PicoIntent, FLIP_STAGES, PICO_MAPPING, recoverable_motion_failure,
+    FOLLOW_PAUSE_CODES, FLIP_STAGES, PICO_MAPPING, PicoControl, PicoFeedback, PicoIntent, recoverable_motion_failure,
     temporary_capture_refusal,
 )
 from bindu_teleoperation.bimanual_session import BimanualSession
@@ -204,9 +204,11 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 ('lift_overload',overload,'scope_changed'),
                 ('lift_overload',overload,'deadline'),
                 ('lift_overload','SHOVEL_LIFT_RETREAT_ODOMETRY_UNAVAILABLE','rest'),
+                ('prepare','PICO_PREPARE_VALIDATOR_FAILED:BIMANUAL_WORKER_EXITED','rest'),
                 ('prepare','REPLAY_ARRIVAL_UNCONFIRMED','rest'),
                 ('flip_dump','PICO_ACTUATOR_FEEDBACK_TIMEOUT:joint:error_rad=.05','rest'),
-                ('stop',None,'rest')):
+                ('stop',None,'rest'),
+                ('stop','follow_pause','rest')):
             with self.subTest(operation=operation,code=code,outcome=outcome):
                 rig=Rig(guided=True,dual=True)
                 rig.core.teleop_mode='bimanual_tool'
@@ -216,7 +218,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 rig.core.phase={'lift_overload':'lift_overload','prepare':'preparing',
                                 'flip_dump':'flipping','stop':'tool_standby'}[operation]
                 rig.core.reason='FLIP_DUMP' if operation=='flip_dump' else 'OPERATION_TEST'
-                intent=rig.core.emit(operation,'lift_overload' if operation=='stop' else None)
+                intent=rig.core.emit(operation,(code or 'lift_overload') if operation=='stop' else None)
                 rig.core.drain()
                 node=self.production('perform','current','wait_operation_rest')
                 node.perform.__func__.__globals__['time']=S(monotonic=lambda:rig.now)
@@ -260,6 +262,33 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertIn('STOP_UNCONFIRMED',rig.core.reason)
 
+    async def test_dead_prepare_validator_ends_the_return_and_new_a_restarts_it(self):
+        from types import SimpleNamespace as S
+        from unittest.mock import Mock
+
+        node=self.production('held_prepare_validation','current')
+        rig=Rig(guided=True,dual=True)
+        node.control=rig.core;node.now=lambda:rig.now
+        intent=rig.core.emit('prepare')
+        old=S(failure='BIMANUAL_WORKER_EXITED',close=Mock())
+        new=S(failure='',ready=True,busy=False)
+        stale=('result',intent.token,[[1.]])
+        node.validator=old;node.validation_result=stale
+        node.make_validator=Mock(return_value=new)
+
+        with self.assertRaisesRegex(RuntimeError,'PICO_PREPARE_VALIDATOR_FAILED:BIMANUAL_WORKER_EXITED'):
+            await node.held_prepare_validation(intent,1.)
+        old.close.assert_not_called()
+        node.make_validator.assert_not_called()
+        self.assertIs(node.validator,old)
+
+        retry=rig.core.emit('prepare')
+        await node.wait_prepare_validator(retry,1.)
+        old.close.assert_called_once_with()
+        node.make_validator.assert_called_once_with()
+        self.assertIs(node.validator,new)
+        self.assertIsNone(node.validation_result)
+
     async def test_a_held_return_never_falls_back_to_unconstrained_path(self):
         from types import SimpleNamespace as S
         from unittest.mock import AsyncMock, Mock
@@ -302,6 +331,21 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     await node.stream_held_prepare(PicoIntent(1,'prepare'),{},'replay','executor',
                                                    S(epoch=2,lease_id='lease'),5.,{'start_lead_s':.1})
 
+    async def test_held_a_stops_sending_when_live_validation_worker_has_failed(self):
+        from types import SimpleNamespace as S
+        from unittest.mock import Mock
+
+        node=self.production('stream_held_prepare')
+        node.reading=lambda:(S(instance_id='executor',lease_epoch=2,lease_active=True),{})
+        node.current=Mock()
+        node.validator=S(failure='BIMANUAL_WORKER_EXITED',submit=Mock())
+        node.submit=S(call_async=Mock())
+        with self.assertRaisesRegex(RuntimeError,'PICO_PREPARE_VALIDATOR_FAILED:BIMANUAL_WORKER_EXITED'):
+            await node.stream_held_prepare(PicoIntent(1,'prepare'),{},'replay','executor',
+                                           S(epoch=2),5.,{'start_lead_s':.1})
+        node.validator.submit.assert_not_called()
+        node.submit.call_async.assert_not_called()
+
     async def test_held_a_resets_teleop_grasp_before_streaming(self):
         import uuid
         from types import SimpleNamespace as S
@@ -310,6 +354,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         for reset_ok in (True,False):
             with self.subTest(reset_ok=reset_ok):
                 node=self.production('execute_held_prepare')
+                node.validator=S(failure='')
                 node.execute_held_prepare.__func__.__globals__.update(
                     uuid=uuid,stamp=lambda value:value,MotionCommand=S,JointTrajectoryPoint=S,
                     Duration=S,Lease=S(Request=S),SubmitMotion=S(Request=S))
@@ -1109,20 +1154,68 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
             reason='FEEDBACK_NOT_STATIONARY',instance_id='executor',profile_hash='p',epoch=3))
         near_hold='SELF_COLLISION_NEAR_HOLD: l2 / l6'
         for code in ('SNOWBOT_HELD_REFERENCE_NOT_STATIONARY',lease_refusal,'SNOWBOT_PDO_STALE',
-                     'BIMANUAL_LEASE_NOT_ACQUIRED:bad-json',near_hold,near_hold+':STOP_UNCONFIRMED'):
+                     'BIMANUAL_LEASE_NOT_ACQUIRED:bad-json',near_hold,near_hold+':STOP_UNCONFIRMED',
+                     *FOLLOW_PAUSE_CODES):
             node=self.production('tick');node.projection_timings=[];node.last_tick_at=None;node.waiters=set();node.validator=S(poll=lambda:None)
             node.state=node.position_ops=node.base=node.head=None;node.last_context_at=node.last_status=1.
             node.compute_command=None;node.poll_flip_prewarm=Mock()
             node.now=lambda:1.;node.feedback=lambda:PicoFeedback(1.,True)
             node.control=S(phase='engaging',teleop_mode='bimanual_tool',context_at=1.,pending=S(operation='follow'),
-                fault_active=False,pause_near_collision=Mock(),
+                fault_active=False,pause_following=Mock(),
                 lock=Mock(),update_feedback=Mock(),tick=Mock(),drain=lambda:[])
             accepted=10 if code.startswith(near_hold) else 0
             node.tool_result=S(done=lambda:True,result=lambda:S(result=S(code=code,accepted_commands=accepted)))
             node.pending_intent=node.record_future=node.running=None
             node.tick()
-            self.assertEqual(node.control.pause_near_collision.called,code==near_hold)
-            self.assertEqual(node.control.lock.called,code!=near_hold and not temporary_capture_refusal(code,accepted))
+            self.assertEqual(node.control.pause_following.called,code==near_hold)
+            self.assertEqual(node.control.lock.called,
+                             code!=near_hold and code not in FOLLOW_PAUSE_CODES and not temporary_capture_refusal(code,accepted))
+
+    def test_active_follow_failures_schedule_a_rest_check_instead_of_locking(self):
+        from types import SimpleNamespace as S
+
+        for code in (*FOLLOW_PAUSE_CODES,'RECORDER_UNAVAILABLE:STOP_UNCONFIRMED','SNOWBOT_PDO_STALE'):
+            with self.subTest(code=code):
+                node=self.offline_timer()
+                node.control.phase='following'
+                node.tool_result=S(done=lambda:True,result=lambda:S(result=S(code=code,accepted_commands=3)))
+                node.tick()
+                self.assertEqual(node.control.phase,'tool_standby' if code in FOLLOW_PAUSE_CODES else 'locked')
+                self.assertEqual(node.pending_intent.operation,'stop')
+                self.assertEqual(node.pending_intent.value,'follow_pause' if code in FOLLOW_PAUSE_CODES else None)
+
+    def test_validator_poll_keeps_prepare_failure_with_its_operation(self):
+        from unittest.mock import Mock
+
+        for operation in ('prepare','ground_recovery'):
+            with self.subTest(operation=operation):
+                node=self.offline_timer()
+                node.control.phase='preparing' if operation=='prepare' else operation
+                intent=node.control.emit(operation)
+                node.control.drain()
+                node.validator.poll=Mock(side_effect=RuntimeError('BIMANUAL_WORKER_EXITED'))
+                node.tick()
+                if operation=='prepare':
+                    self.assertIs(node.control.pending,intent)
+                    self.assertFalse(node.control.fault_active)
+                else:
+                    self.assertTrue(node.control.fault_active)
+                    self.assertEqual(node.control.pending.operation,'stop')
+
+    def offline_timer(self):
+        from types import SimpleNamespace as S
+        from unittest.mock import Mock
+
+        rig=Rig(guided=True,dual=True)
+        node=self.production('tick')
+        node.projection_timings=[];node.last_tick_at=None;node.waiters=set()
+        node.validator=S(poll=lambda:None);node.control=rig.core
+        node.state=node.position_ops=node.base=node.head=node.tool_result=None
+        node.pending_intent=node.record_future=None;node.running=S(done=lambda:False)
+        node.last_context_at=rig.core.context_at;node.last_status=rig.now
+        node.compute_command=None;node.poll_flip_prewarm=Mock();node.event=Mock()
+        node.now=lambda:rig.now;node.feedback=lambda:PicoFeedback(rig.now,True)
+        return node
 
     def test_continuous_axial_ignores_x_without_changing_gripper_opening(self):
         r=Rig(load='held',guided=True,dual=True,direct=True)
@@ -1141,7 +1234,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 r.core.phase='following'
                 r.grips=[1.,1.];r.step()
                 reason='SELF_COLLISION_NEAR_HOLD: l2 / l6'
-                r.core.pause_near_collision(reason,r.now)
+                r.core.pause_following(reason,r.now)
                 self.assertEqual([i.operation for i in r.core.drain()],['stop'])
                 self.assertFalse(r.core.fault_active)
                 r.complete(stop_ok,'PICO_STOP_UNCONFIRMED' if not stop_ok else '')
@@ -1484,10 +1577,12 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         from types import SimpleNamespace as S
         path=Path(find_spec('snowbot_teleop.node').origin)
         node=next(n for n in ast.parse(path.read_text()).body if isinstance(n,ast.ClassDef) and n.name=='PicoNode')
+        if set(names)&{'validate_prepare','prepare_held_tool','held_prepare_validation','execute_held_prepare','stream_held_prepare'}:
+            names=(*names,'wait_prepare_validator','check_prepare_validator')
         methods=[n for n in node.body if getattr(n,'name','') in names]
         module=ast.Module(body=[ast.ClassDef(name='Actual',bases=[],keywords=[],body=methods,decorator_list=[])],type_ignores=[])
         namespace=dict(json=json,math=__import__('math'),time=S(monotonic=lambda:0.),parameters_for=parameters_for,
-            FLIP_STAGES=FLIP_STAGES,PicoFeedback=PicoFeedback,
+            FLIP_STAGES=FLIP_STAGES,FOLLOW_PAUSE_CODES=FOLLOW_PAUSE_CODES,PicoFeedback=PicoFeedback,
             recoverable_motion_failure=recoverable_motion_failure,
             temporary_capture_refusal=temporary_capture_refusal,lift_retry_nonce=lift_retry_nonce,
             seconds=lambda stamp:stamp.sec+stamp.nanosec*1e-9,
@@ -1767,7 +1862,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         node.validation_result=('result',token,{})
                     return True
-                node.validator=S(ready=True,busy=False,startup_timeout=1.,submit=submit)
+                node.validator=S(ready=True,busy=False,failure='',startup_timeout=1.,submit=submit)
                 async def move(intent,target,duration,*,checked_start,fit_duration=False):
                     self.assertEqual(checked_start,actual)
                     moves.append(target['joint'])
@@ -1863,7 +1958,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     node.profile=S(groups={'arm':['joint']},limits={'joint':(-1.,1.)},feedback_tolerances={'joint_position':.002})
                     node.reading=lambda:(S(joints=S(name=['joint'],velocity=[0.])),{'joint':0.})
                     def submit(*args,**kwargs):node.validation_result=('result',1,{});return True
-                    node.validator=S(ready=True,busy=False,startup_timeout=1.,submit=Mock(side_effect=submit))
+                    node.validator=S(ready=True,busy=False,failure='',startup_timeout=1.,submit=Mock(side_effect=submit))
                     intent=S(operation='prepare',token=1)
                     await node.validate_prepare(intent)
                     node.validator.submit.assert_called_once_with('prepare_recovery_path',1,{'joint':0.},[.2])
@@ -1882,7 +1977,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 node.profile=S(groups={'arm':['joint']},limits={'joint':(-1.,1.)},feedback_tolerances={'joint_position':.002})
                 node.reading=lambda:(S(joints=S(name=['joint'],velocity=[0.])),{'joint':0.})
                 def submit(*args,**kwargs):node.validation_result=('result',1,{});return True
-                node.validator=S(ready=True,busy=False,startup_timeout=1.,submit=Mock(side_effect=submit))
+                node.validator=S(ready=True,busy=False,failure='',startup_timeout=1.,submit=Mock(side_effect=submit))
                 target={'finger':.1}
                 await node.validate_prepare(S(token=1),target)
                 expected='gripper_path' if mode=='bimanual_tool' else 'gripper_body_path'
@@ -2164,7 +2259,7 @@ class LimitRecoveryRuntimeTests(unittest.IsolatedAsyncioTestCase):
         node.prepare_hold_reference=AsyncMock(return_value={'positions':{'joint':-.995}})
         def submit(operation,token,feedback,target,**extra):
             node.validation_result=('result',token,{});return True
-        node.validator=S(ready=True,busy=False,startup_timeout=1.,submit=Mock(side_effect=submit))
+        node.validator=S(ready=True,busy=False,failure='',startup_timeout=1.,submit=Mock(side_effect=submit))
         self.assertEqual(await node.validate_prepare(S(token=1)),{'joint':-.965})
         node.validator.submit.assert_called_once_with('prepare_limit_recovery_path',1,measured,[-.965],reference={'joint':-.995})
         self.assertEqual(measured,{'joint':-1.01})
@@ -2457,6 +2552,7 @@ class PrepareReturnPathTests(unittest.IsolatedAsyncioTestCase):
     def node(self, load='unknown', mode='bimanual_tool', *, error=None, changed=False):
         from types import SimpleNamespace as S
         from unittest.mock import Mock
+        from snowbot_teleop.node import PicoNode
         node=S(control=S(load=load,teleop_mode=mode),position_contract=True,unheld_test=False,
             prepare_positions={'joint':.2},names=('joint',),cfg={},
             tool_cfg={'resource_groups':['arm']},profile=S(groups={'arm':('joint',)},
@@ -2468,7 +2564,9 @@ class PrepareReturnPathTests(unittest.IsolatedAsyncioTestCase):
         def submit(operation, token, feedback, target, **kwargs):
             node.validation_result=('error',token,error) if error else ('result',token,{})
             return True
-        node.validator=S(ready=True,busy=False,startup_timeout=1.,submit=Mock(side_effect=submit))
+        node.validator=S(ready=True,busy=False,failure='',startup_timeout=1.,submit=Mock(side_effect=submit))
+        node.wait_prepare_validator=PicoNode.wait_prepare_validator.__get__(node)
+        node.check_prepare_validator=PicoNode.check_prepare_validator.__get__(node)
         return node
 
     async def test_return_does_not_preserve_captured_grasp_in_either_mode_or_any_load_state(self):

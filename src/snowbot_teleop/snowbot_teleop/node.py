@@ -22,7 +22,8 @@ from trajectory_msgs.msg import JointTrajectoryPoint
 from builtin_interfaces.msg import Duration
 from bindu_contracts.teleoperation import VRFrame, load_tool_config
 from snowbot_teleop.control import (
-    PicoControl, PicoFeedback, FLIP_STAGES, PICO_MAPPING, recoverable_motion_failure, temporary_capture_refusal,
+    FOLLOW_PAUSE_CODES, FLIP_STAGES, PICO_MAPPING, PicoControl, PicoFeedback, recoverable_motion_failure,
+    temporary_capture_refusal,
 )
 from snowbot_teleop.hard_contact import BaseRetreat, LIFT_RETRIED, RETRACTING, lift_retry_nonce
 from bindu_kinematics.bimanual_worker import BimanualWorker
@@ -765,6 +766,27 @@ class PicoNode(RuntimeNode):
         await self.move(intent, dict(zip(plan.names, plan.points[-1])), plan.duration, replay=plan)
         return True
 
+    def check_prepare_validator(self):
+        if self.validator.failure:
+            raise RuntimeError('PICO_PREPARE_VALIDATOR_FAILED:'+self.validator.failure)
+
+    async def wait_prepare_validator(self,intent,timeout):
+        self.current(intent)
+        if self.validator.failure and intent.operation=='prepare':
+            try:
+                self.validator.close()
+                self.validator=self.make_validator()
+            except (RuntimeError,OSError) as exc:
+                raise RuntimeError('PICO_PREPARE_VALIDATOR_FAILED:'+str(exc)) from exc
+            self.validation_result=None
+        deadline=time.monotonic()+timeout
+        while True:
+            self.current(intent)
+            self.check_prepare_validator()
+            if self.validator.ready and not self.validator.busy:return deadline
+            if time.monotonic()>=deadline:raise RuntimeError('PICO_PREPARE_VALIDATOR_TIMEOUT')
+            await self.pause()
+
     async def prepare_held_tool(self,intent,flip_return=None):
         """Plan a synchronized return from the authenticated stopped hold."""
         from snowbot_teleop.replay import check_held_prepare_dynamics
@@ -775,11 +797,7 @@ class PicoNode(RuntimeNode):
         _,measured=self.reading()
         anchor=hold['positions']
         timeout=parameters_for(self,'pico')['validation_worker_timeout_s']
-        deadline=time.monotonic()+timeout
-        while not self.validator.ready or self.validator.busy:
-            self.current(intent)
-            if time.monotonic()>=deadline:raise RuntimeError('PICO_PREPARE_VALIDATOR_TIMEOUT')
-            await self.pause()
+        deadline=await self.wait_prepare_validator(intent,timeout)
         self.validation_result=None
         caps=[[min(getattr(self.profile,getter)(name),self.trajectory_limits['trajectory_max_'+field])
                for name in self.names] for getter,field in (
@@ -807,8 +825,10 @@ class PicoNode(RuntimeNode):
         return hold,measured,knots
 
     async def held_prepare_validation(self,intent,deadline):
+        self.check_prepare_validator()
         while self.validation_result is None:
             self.current(intent)
+            self.check_prepare_validator()
             if time.monotonic()>=deadline:raise RuntimeError('PICO_HELD_PREPARE_VALIDATION_TIMEOUT')
             await self.pause()
         kind,token,value=self.validation_result
@@ -823,6 +843,7 @@ class PicoNode(RuntimeNode):
             raise RuntimeError('PREPARE_STATE_CHANGED')
 
     async def execute_held_prepare(self,intent,hold,measured,knots):
+        self.check_prepare_validator()
         timing=parameters_for(self,'replay')
         identifier=uuid.uuid4().hex
         task='pico_held_prepare_'+identifier
@@ -899,6 +920,7 @@ class PicoNode(RuntimeNode):
                     raise RuntimeError('PICO_STOP_UNCONFIRMED:HELD_PREPARE_RESULT')
                 if not (result['completed'] and result['measured_arrival_confirmed']):
                     raise RuntimeError(result.get('error') or 'PREPARE_HELD_ARRIVAL_UNCONFIRMED')
+                self.check_prepare_validator()
                 if check_pending:await self.held_prepare_validation(intent,now+self.tool_cfg['feedback_max_age'])
                 _,measured=self.reading()
                 if not self.validator.submit('check_loaded_prepare_feedback',intent.token,measured):
@@ -907,6 +929,7 @@ class PicoNode(RuntimeNode):
                 return
             if not state.lease_active or state.lease_epoch!=lease.epoch:
                 raise RuntimeError('PICO_EXECUTION_AUTHORITY_CHANGED')
+            self.check_prepare_validator()
             if check_pending and self.validation_result is not None:
                 await self.held_prepare_validation(intent,now)
                 check_pending=False
@@ -1410,11 +1433,7 @@ class PicoNode(RuntimeNode):
         start_tolerance=prepare_start_tolerance(self.profile,self.cfg)
         target=targets if gripper_move else {n:self.prepare_positions[n]
                 for g in self.tool_cfg['resource_groups'] for n in self.profile.groups[g]}
-        end=time.monotonic()+self.validator.startup_timeout
-        while not self.validator.ready or self.validator.busy:
-            self.current(intent)
-            if time.monotonic()>end:raise RuntimeError('PICO_PREPARE_VALIDATOR_TIMEOUT')
-            await self.pause()
+        await self.wait_prepare_validator(intent,self.validator.startup_timeout)
         names=[n for g in self.tool_cfg['resource_groups'] for n in self.profile.groups[g]]
         reference=q
         # The held-reference recovery contract is only for measured excursions.
@@ -1462,6 +1481,7 @@ class PicoNode(RuntimeNode):
         end=time.monotonic()+30.
         while self.validation_result is None:
             self.current(intent)
+            self.check_prepare_validator()
             if time.monotonic()>end:raise RuntimeError('PICO_PREPARE_VALIDATION_TIMEOUT')
             await self.pause()
         kind,token,value=self.validation_result
@@ -1791,8 +1811,8 @@ class PicoNode(RuntimeNode):
 
     async def perform(self,intent):
         ok=False;reason='';read_only=False;rejected=False;canceled=False;stopped_failure=False
-        lift_stop=intent.operation=='stop' and intent.value=='lift_overload'
-        idle_stop_check=intent.operation=='stop' and intent.value is not None and not lift_stop
+        rest_stop=intent.operation=='stop' and intent.value in ('lift_overload','follow_pause')
+        idle_stop_check=intent.operation=='stop' and intent.value is not None and not rest_stop
         try:
             if intent.operation=='recover':await self.recover(intent)
             elif (intent.operation not in FLIP_STAGES or not self.handoff_complete or
@@ -1901,7 +1921,7 @@ class PicoNode(RuntimeNode):
                 await self.ground_recovery(intent)
             elif intent.operation=='lift_overload':
                 await self.retry_overloaded_lift(intent)
-            elif lift_stop:
+            elif rest_stop:
                 await self.wait_operation_rest(intent)
             elif intent.operation=='manual_grippers':
                 if (not self.position_ops or self.control.phase!='gripper_control' or
@@ -1988,7 +2008,7 @@ class PicoNode(RuntimeNode):
                 temporary_capture_refusal(self.tool_result.result().result.code,
                     self.tool_result.result().result.accepted_commands))
             try:
-                if (intent.operation!='recover' and not (idle_stop_check or lift_stop) and
+                if (intent.operation!='recover' and not (idle_stop_check or rest_stop) and
                         not (read_only and intent.operation in FLIP_STAGES)):
                     await self.cancel_tool()
                 if recoverable_motion_failure(intent.operation,reason):
@@ -2031,7 +2051,9 @@ class PicoNode(RuntimeNode):
             item=self.validator.poll()
             if item is not None:self.validation_result=item
         except RuntimeError as exc:
-            if self.control.pending and self.control.pending.operation in ('prepare','ground_recovery'):self.control.lock(str(exc),self.now())
+            # A's own validation coroutine stops the return if its worker fails.
+            # Ground recovery keeps the existing protection until explicitly checked.
+            if self.control.pending and self.control.pending.operation=='ground_recovery':self.control.lock(str(exc),self.now())
         feedback=self.feedback()
         if not self.compute_command:
             self.poll_flip_prewarm(feedback.healthy)
@@ -2046,20 +2068,22 @@ class PicoNode(RuntimeNode):
             ended=self.tool_result.result().result
             # The pending follow operation owns cancellation and exact stop proof.
             # Do not let this timer latch its transient pre-target refusal first.
-            canceling_capture=(self.control.pending and self.control.pending.operation=='follow' and
-                temporary_capture_refusal(ended.code,ended.accepted_commands))
+            finishing_follow=(self.control.pending and self.control.pending.operation=='follow' and
+                (temporary_capture_refusal(ended.code,ended.accepted_commands) or ended.code in FOLLOW_PAUSE_CODES))
             if (self.control.phase=='following' and not self.control.pending and
                     (nonce:=lift_retry_nonce(ended.code)) is not None):
                 self.control.phase,self.control.reason='lift_overload','SHOVEL_LIFT_RETREAT'
                 self.control.emit('lift_overload',nonce)
             elif self.control.phase=='contact_retracting' or ended.code.startswith('SHOVEL_HARD_CONTACT_'):
                 self.control.finish_hard_contact(ended.code,self.now())
-            elif not canceling_capture:
+            elif not finishing_follow:
                 prefix=('PICO_ARMS_SESSION_ENDED:' if self.control.teleop_mode=='independent_arms'
                         else 'PICO_TOOL_SESSION_ENDED:')
                 if (ended.code.startswith('SELF_COLLISION_NEAR_HOLD:') and
                         'STOP_UNCONFIRMED' not in ended.code and not self.control.fault_active):
-                    self.control.pause_near_collision(ended.code,self.now())
+                    self.control.pause_following(ended.code,self.now())
+                elif ended.code in FOLLOW_PAUSE_CODES and not self.control.fault_active:
+                    self.control.pause_following(prefix+ended.code,self.now(),require_rest=True)
                 else:
                     self.control.lock(prefix+ended.code,self.now())
         for intent in self.control.drain():

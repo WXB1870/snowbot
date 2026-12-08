@@ -11,6 +11,7 @@ from bindu_teleoperation.vr.mapping import pose_matrix
 
 PICO_MAPPING = 'pico_snowbot_v1'
 FLIP_STAGES = ('flip_dump', 'flip_return')
+FOLLOW_PAUSE_CODES = ('BIMANUAL_CLEARANCE_HOLD_TIMEOUT', 'RECORDER_UNAVAILABLE')
 
 
 def temporary_capture_refusal(code, accepted_commands):
@@ -36,14 +37,20 @@ def recoverable_motion_failure(operation, reason):
     if not reason.startswith('RuntimeError:') or 'STOP_UNCONFIRMED' in reason:
         return False
     code=reason.removeprefix('RuntimeError:')
+    if operation=='follow':
+        return code in FOLLOW_PAUSE_CODES
     if operation=='lift_overload':
         return code in ('SHOVEL_LIFT_RETRY_OVERLOADED','SHOVEL_LIFT_RETREAT_TIMEOUT',
                         'SHOVEL_LIFT_RETREAT_ODOMETRY_UNAVAILABLE','SHOVEL_LIFT_RETREAT_OUT_OF_BOUNDS',
                         'SHOVEL_LIFT_RETREAT_BASE_UNVERIFIED','SHOVEL_LIFT_RETREAT_REQUIRES_STOPPED_BASE')
-    if operation=='prepare' and code in ('REPLAY_ARRIVAL_UNCONFIRMED','PREPARE_HELD_ARRIVAL_UNCONFIRMED',
-                                         'PICO_GRIPPER_OPERATION_FAILED:left:POSITION_TIMEOUT',
-                                         'PICO_GRIPPER_OPERATION_FAILED:right:POSITION_TIMEOUT'):
-        return True
+    if operation=='prepare':
+        if code.startswith('PICO_PREPARE_VALIDATOR_FAILED:') or code in (
+                'PICO_PREPARE_VALIDATOR_TIMEOUT','PICO_PREPARE_VALIDATION_TIMEOUT',
+                'PICO_HELD_PREPARE_VALIDATION_TIMEOUT','PICO_HELD_PREPARE_FEEDBACK_UNCONFIRMED',
+                'REPLAY_ARRIVAL_UNCONFIRMED','PREPARE_HELD_ARRIVAL_UNCONFIRMED',
+                'PICO_GRIPPER_OPERATION_FAILED:left:POSITION_TIMEOUT',
+                'PICO_GRIPPER_OPERATION_FAILED:right:POSITION_TIMEOUT'):
+            return True
     return operation in ('prepare',*FLIP_STAGES) and code.startswith('PICO_ACTUATOR_FEEDBACK_TIMEOUT:')
 
 
@@ -266,11 +273,11 @@ class PicoControl:
             self.supported=False
             self.emit('stop')
 
-    def pause_near_collision(self, reason, now):
+    def pause_following(self, reason, now, *, require_rest=False):
         self.phase, self.reason, self.changed_at = 'tool_standby', reason, now
         self.squeeze_released = [False, False]
         self.a_since = None
-        self.emit('stop')
+        self.emit('stop','follow_pause' if require_rest else None)
 
     def begin_hard_contact(self, now):
         self.contact_recovery = True
@@ -997,6 +1004,12 @@ def loading_guide(view, modes):
         if view.get('reason')=='PREPARE_RELEASE_TRIGGERS_FIRST':
             return dict(title='先松开两侧扳机',detail='夹爪闭合停稳后，继续按住 A 可回准备位；保持双侧握松开',key='Trigger',step='prepare_wait')
         return dict(title='夹爪独立开合',detail='按住对应扳机打开，松开闭合；保持双侧握松开，B 停止并退出',key='Trigger',step='grippers')
+    if phase in ('standby','tool_standby'):
+        reason=view.get('reason','')
+        if reason.endswith(':RECORDER_UNAVAILABLE'):
+            return dict(title='录制不可用，遥操作已暂停',detail='录制就绪后松握再接合',key='握',step='retry')
+        if reason.endswith(':BIMANUAL_CLEARANCE_HOLD_TIMEOUT'):
+            return dict(title='避碰等待超时，遥操作已暂停',detail='停稳后松握再接合，重新检查姿态',key='握',step='retry')
     if phase=='standby':
         if view.get('reason')=='GRIPPER_CLOSE_HELD':
             return dict(title='夹爪闭合已停止',detail='未到空载闭合端点，可能接触物体；夹持状态仍需现场确认，可继续操作',key='',step='gripper_held')
@@ -1005,6 +1018,8 @@ def loading_guide(view, modes):
             return dict(title='正在退出夹爪开合',detail='等待夹爪停止确认；保持双侧握松开',key='',step='gripper_stop')
         if reason=='RuntimeError:SHOVEL_LIFT_RETRY_OVERLOADED':
             return dict(title='重抬仍过载，已停稳待命',detail='不再自动重抬，松开双侧握后可重新接管',key='握',step='retry')
+        if reason.startswith('RuntimeError:PICO_PREPARE_VALIDATOR_FAILED:'):
+            return dict(title='回位校验中断，已停稳待命',detail='可松握再接合，或重新长按 A 校验回位',key='握',step='retry')
         if (reason.startswith('RuntimeError:PICO_ACTUATOR_FEEDBACK_TIMEOUT:') or
                 reason in ('RuntimeError:REPLAY_ARRIVAL_UNCONFIRMED','RuntimeError:PREPARE_HELD_ARRIVAL_UNCONFIRMED')):
             return dict(title='未确认到位，已停稳待命',
