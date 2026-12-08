@@ -32,7 +32,7 @@
     0.4
   ],
   "timing_defaults": "../control/runtime_parameters.json",
-  "engage_seconds": 1.0,
+  "engage_seconds": 0.25,
   "pico_grasp_resume_seconds": 0.08,
   "position_scale": 1.0,
   "vr_tool_mapping": "hand_line_midpoint",

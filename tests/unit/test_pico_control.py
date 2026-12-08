@@ -844,6 +844,36 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         node.feedback.assert_not_called()
         node.tools.send_goal_async.assert_not_called()
 
+    async def test_regrip_skips_mode_action_only_when_mode_is_already_ready(self):
+        from types import SimpleNamespace as S
+        from unittest.mock import AsyncMock, Mock
+
+        for phase,selected,requested in (('READY','bimanual_tool',None),
+                                         ('SAFE','',None),
+                                         ('READY','bimanual_tool','independent_arms')):
+            with self.subTest(phase=phase,selected=selected,requested=requested):
+                node=self.production('select_tool_mode')
+                node.select_tool_mode.__func__.__globals__['SelectTeleopMode']=S(Goal=S)
+                node.position_contract=True
+                node.control=S(teleop_mode='bimanual_tool')
+                node.mode=S(phase=phase,mode=selected,generation=4,changed_at=S(sec=1,nanosec=0))
+                node.current=Mock();node.now=lambda:1.1
+                target=requested or node.control.teleop_mode
+
+                def result():
+                    node.mode=S(phase='READY',mode=target,generation=5,changed_at=S(sec=1,nanosec=0))
+                    return S(result=S(success=True,generation=5))
+
+                node.modes=S(send_goal_async=Mock(return_value=S(accepted=True,get_result_async=result)))
+                node.wait=AsyncMock(side_effect=lambda reply,*args:reply)
+                await node.select_tool_mode(PicoIntent(1,'follow'),requested)
+                self.assertEqual(node.release_until,float('inf'))
+                if requested is None and phase=='READY':
+                    node.modes.send_goal_async.assert_not_called()
+                else:
+                    goal=node.modes.send_goal_async.call_args.args[0]
+                    self.assertEqual((goal.mode,goal.expected_generation),(target,4))
+
     def test_independent_no_grant_after_pause_does_not_latch_residual_speed(self):
         code='RuntimeError:BIMANUAL_LEASE_NOT_ACQUIRED:'+json.dumps(dict(
             reason='FEEDBACK_NOT_STATIONARY',instance_id='execution',profile_hash='profile',epoch=4))

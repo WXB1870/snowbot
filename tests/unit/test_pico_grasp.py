@@ -117,6 +117,32 @@ class GraspContinuationTests(unittest.TestCase):
         self.feed(session,.12,virtual=True)
         self.assertEqual(session.mode,'idle');self.assertFalse(session.resumed_grasp)
 
+    def test_real_grasp_engages_after_a_quarter_second_without_an_initial_target_jump(self):
+        from bindu_contracts.teleoperation import load_tool_config
+
+        path=package_share('snowbot_bringup')/'config/robots/snowbot/model/bimanual_snowbot_real.json'
+        session=BimanualSession(load_tool_config(path),1,0.)
+
+        def feed(t,held,offset=0.):
+            head=tuple(np.eye(4).ravel())
+            frames=[]
+            for i,side in enumerate(('left','right')):
+                pose=np.eye(4);pose[:2,3]=(i*.34,offset)
+                frames.append(VRFrame('headset',round(t*1000),t,side,tuple(pose.ravel()),float(held),0.,
+                    mapping=PICO_MAPPING,head_pose=head,head_stamp=t,head_source_id='headset',head_seq=1))
+            session.ingest(*frames,t)
+
+        feed(.02,True);feed(.30,True)
+        self.assertEqual(session.mode,'idle')  # A held squeeze on entry cannot engage.
+        feed(.32,False);feed(.34,True);feed(.58,True)
+        self.assertEqual(session.mode,'idle')
+        feed(.60,True);feed(.62,True,.08)
+        self.assertEqual(session.mode,'follow')
+        self.assertIsNone(session.target)
+        measured=np.eye(4);measured[:3,3]=(.8,-.2,.3)
+        session.capture(measured)
+        np.testing.assert_allclose(session.target,measured,atol=1e-12)
+
 
 
 if __name__ == "__main__":

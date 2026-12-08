@@ -1520,9 +1520,12 @@ class PicoNode(RuntimeNode):
 
     async def select_tool_mode(self,intent,mode=None):
         self.current(intent)
-        mode=mode or self.control.teleop_mode
         if self.mode is None:raise RuntimeError('PICO_MODE_AUTHORITY_UNAVAILABLE')
         self.release_until=float('inf')  # Mode selection requires released projected hands.
+        if (mode is None and self.position_contract and self.mode.phase=='READY' and
+                self.mode.mode==self.control.teleop_mode):
+            return  # The follow Action still checks the current mode and admits fresh input.
+        mode=mode or self.control.teleop_mode
         goal=SelectTeleopMode.Goal(mode=mode,side='',expected_generation=self.mode.generation,timeout=5.)
         handle=await self.wait(self.modes.send_goal_async(goal))
         if not handle.accepted:raise RuntimeError('PICO_MODE_REJECTED')
