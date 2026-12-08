@@ -2,11 +2,15 @@
 import json
 import math
 import time
+import uuid
+
+import numpy as np
 
 from bindu_runtime.bimanual_tool_node import BimanualToolNode
 from bindu_runtime.common import seconds, spin
 from snowbot_hardware.gripper import validate_config, JOINTS
-from .hard_contact import HardContact, ShovelKinematics, RETRACT_DISTANCE_M, RETRACTED, RETRACTING
+from .hard_contact import (HardContact, LiftOverload, ShovelKinematics, LIFT_OVERLOAD, LIFT_RETRIED,
+                           RETRACT_DISTANCE_M, RETRACTED, RETRACTING)
 
 
 def load_grippers(config, profile, mode):
@@ -39,15 +43,20 @@ class SnowbotToolNode(BimanualToolNode):
             self.cfg['recovery_velocity_tolerance_rad_s'] = self.runtime_parameters['pico']['recovery_velocity_tolerance_rad_s']
         self.contact_guard = None
         self.contact_latched = False
+        self.lift_guard = None
+        self.lift_retry = None
         config = self.cfg.get('hard_contact', {})
+        lift = self.cfg.get('lift_overload', {})
         if type(config.get('enabled', False)) is not bool:
             raise ValueError('SHOVEL_HARD_CONTACT_ENABLED')
-        if config.get('enabled'):
+        if type(lift.get('enabled', False)) is not bool:
+            raise ValueError('SHOVEL_LIFT_OVERLOAD_ENABLED')
+        if config.get('enabled') or lift.get('enabled'):
             if self.simulation or not self.trajectory_reference or self.input_source != 'vr':
                 raise ValueError('SHOVEL_HARD_CONTACT_REQUIRES_REAL_PICO_POSITION_SESSION')
-            self.configure_contact(config)
+            self.configure_contact(config, lift)
 
-    def configure_contact(self, config):
+    def configure_contact(self, config, lift):
         from rclpy.qos import QoSProfile, ReliabilityPolicy
         from snowbot_ctl_msgs.msg import PositionObservation, PositionSessionState
         from snowbot_hardware.protocol import GraphSnapshot
@@ -56,7 +65,10 @@ class SnowbotToolNode(BimanualToolNode):
 
         if not hasattr(BimanualToolNode, 'follow_interlock'):
             raise RuntimeError('SHOVEL_HARD_CONTACT_REQUIRES_PAIRED_BINDU')
-        self.contact_guard = HardContact(config, ShovelKinematics(self.cfg, self.names))
+        if config.get('enabled'):
+            self.contact_guard = HardContact(config, ShovelKinematics(self.cfg, self.names))
+        if lift.get('enabled'):
+            self.lift_guard = LiftOverload(lift, ShovelKinematics(self.cfg, self.names))
         self.contact_health = SessionHealth(self.now)
         self.contact_q = None
         self.contact_pico = None
@@ -66,8 +78,8 @@ class SnowbotToolNode(BimanualToolNode):
         self.create_subscription(PositionObservation, '/bindu/position/observation', self.contact_observe, qos)
         self.create_subscription(PositionSessionState, '/bindu/position/servo_state', self.contact_servo_state, qos)
         self.create_subscription(String, 'teleop/pico/state', self.contact_pico_state, 1)
-        self.follow_interlock = self.protect_shovel
-        self.protective_candidate = self.contact_guard.candidate
+        self.follow_interlock = self.shovel_interlock
+        self.protective_candidate = self.check_protective_candidate
 
     def servo_source(self, topic, kind):
         endpoints = self.contact_graph.get_publishers_info_by_topic(topic)
@@ -98,15 +110,14 @@ class SnowbotToolNode(BimanualToolNode):
         except ValueError:
             self.contact_pico = None
 
-    def contact_sample(self):
-        guard = self.contact_guard
-        msg = self.contact_health.require_observation(guard.max_age)
+    def contact_sample(self, max_age):
+        msg = self.contact_health.require_observation(max_age)
         right_force = getattr(msg, 'wrench', ())[6:9]
         sensor_age = getattr(msg, 'sensor_age', ())
         publication_age = max(0., self.now()-seconds(msg.header.stamp))
         if (msg.valid_mask != 0xfffff or not (getattr(msg, 'sensor_valid_mask', 0) & 2) or
                 len(right_force) != 3 or len(sensor_age) != 2 or not all(math.isfinite(x) for x in right_force) or
-                not 0 <= sensor_age[1] <= guard.max_age - publication_age):
+                not 0 <= sensor_age[1] <= max_age - publication_age):
             raise RuntimeError('SHOVEL_HARD_CONTACT_WRENCH_UNAVAILABLE')
         stamp, servo = self.contact_health.states.get('servo', (0., None))
         if (servo is None or not servo.feedback_ready or not 0 <= self.now()-stamp <= self.cfg['feedback_max_age'] or
@@ -114,13 +125,57 @@ class SnowbotToolNode(BimanualToolNode):
             raise RuntimeError('SHOVEL_HARD_CONTACT_POWERED_HOLD_UNAVAILABLE')
         return self.contact_q, right_force
 
+    def check_protective_candidate(self, measured, reference, positions):
+        if self.contact_guard is not None and self.contact_guard.contact is not None:
+            self.contact_guard.candidate(measured, reference, positions)
+
+    def shovel_interlock(self, goal, session, accepted, protective_accepted):
+        task = goal.request.task_id
+        guard = self.lift_guard
+        if guard is not None and task.startswith('pico_'):
+            if task.startswith('pico_retry_'):
+                retry = self.lift_retry
+                if (retry is None or task != retry['task'] or time.monotonic() >= retry['deadline']
+                        or retry.setdefault('session', session.identity) != session.identity):
+                    raise RuntimeError('SHOVEL_LIFT_RETRY_AUTHORITY_LOST')
+                joints, wrench = self.contact_sample(guard.max_age)
+                pose, load = guard.observe(joints, wrench, session.anchor_tool)
+                if load >= guard.trip_n:
+                    raise RuntimeError('SHOVEL_LIFT_RETRY_OVERLOADED')
+                target = retry['target']
+                error = np.linalg.norm(((target-pose) @ np.r_[retry['point'], 1.])[:3])
+                if (protective_accepted and error <= .01 and
+                        np.linalg.norm(target[:3,:3]-pose[:3,:3]) <= .05):
+                    raise RuntimeError(LIFT_RETRIED)
+                return target
+            if session.target is not None and (self.contact_guard is None or self.contact_guard.contact is None):
+                joints, wrench = self.contact_sample(guard.max_age)
+                pose, load = guard.observe(joints, wrench, session.anchor_tool)
+                if (guard.lifting(pose, session.target, session.control_point_in_tool)
+                        and load >= guard.trip_n):
+                    nonce = uuid.uuid4().hex
+                    point = np.asarray(session.control_point_in_tool).copy()
+                    # Retry the lift in the chassis frame after retreat. Keep the
+                    # measured tip attitude and horizontal position when resuming.
+                    target = pose.copy()
+                    target[2,3] += ((session.target-pose) @ np.r_[point, 1.])[2]
+                    self.lift_retry = dict(task='pico_retry_'+task[5:]+'_'+nonce,
+                                           deadline=time.monotonic()+18., target=target, point=point)
+                    self.event('SHOVEL_LIFT_OVERLOAD', json.dumps(dict(force_n=load,
+                        measurement_stamp=self.contact_health.measurement_stamp, retreat_m=RETRACT_DISTANCE_M)),
+                        task)
+                    raise RuntimeError(LIFT_OVERLOAD+nonce)
+        if self.contact_guard is not None:
+            return self.protect_shovel(goal, session, accepted, protective_accepted)
+        return None
+
     def protect_shovel(self, goal, session, accepted, protective_accepted):
         if not goal.request.task_id.startswith('pico_') or session.target is None:
             return None
         guard = self.contact_guard
         now = time.monotonic()
         try:
-            q, right_force = self.contact_sample()
+            q, right_force = self.contact_sample(guard.max_age)
             if guard.contact is None:
                 if not guard.scan(q, right_force, session.anchor_tool, session.target, now,
                                   self.contact_health.measurement_stamp, session.control_point_in_tool):
@@ -160,7 +215,10 @@ class SnowbotToolNode(BimanualToolNode):
                                        accepted_commands=accepted)
 
     def goal(self, request):
-        if self.contact_latched:
+        retry = self.lift_retry
+        if self.contact_latched or (request.task_id.startswith('pico_retry_') and
+                (retry is None or retry['task'] != request.task_id or 'session' in retry
+                 or time.monotonic() >= retry['deadline'])):
             from rclpy.action import GoalResponse
             return GoalResponse.REJECT
         return super().goal(request)
@@ -170,7 +228,7 @@ class SnowbotToolNode(BimanualToolNode):
             return await super().recover(request, reply)
 
         def check_load():
-            q, right_force = self.contact_sample()
+            q, right_force = self.contact_sample(self.contact_guard.max_age)
             _, force = self.contact_guard.observe(q, right_force, self.contact_guard.anchor)
             if not self.contact_guard.released(force):
                 raise RuntimeError('SHOVEL_HARD_CONTACT_LOAD_NOT_RELEASED')

@@ -22,7 +22,7 @@ from trajectory_msgs.msg import JointTrajectoryPoint
 from builtin_interfaces.msg import Duration
 from bindu_contracts.teleoperation import VRFrame, load_tool_config
 from snowbot_teleop.control import PicoControl, PicoFeedback, FLIP_STAGES, PICO_MAPPING, temporary_capture_refusal
-from snowbot_teleop.hard_contact import RETRACTING
+from snowbot_teleop.hard_contact import BaseRetreat, LIFT_RETRIED, RETRACTING, lift_retry_nonce
 from bindu_kinematics.bimanual_worker import BimanualWorker
 from bindu_interfaces.msg import VRInput, ExecutionState, MotionCommand, TeleopModeState, RecorderHealth, RuntimeEvent
 from bindu_execution.interpolation import Curve, State
@@ -75,6 +75,9 @@ class PicoNode(RuntimeNode):
         from snowbot_hardware.parameters import apply_deployment_ground_clearance, load_parameters, apply_tool_timing, load_mode_config, require_dual_axial_grasp
         self.runtime_parameters=load_parameters(self.declare_parameter('parameters_config','',descriptor=ParameterDescriptor(read_only=True)).value or None)
         self.base = None
+        self.base_retreat = None
+        self.lift_retrying = False
+        self.dump_ground = None
         if self.get_parameter('base_config').value:
             from bindu_runtime.teleop_base import TeleopBase
             pico = self.runtime_parameters['pico']
@@ -194,6 +197,7 @@ class PicoNode(RuntimeNode):
                 self.cfg.get('compact_flip')):
             from bindu_contracts.resources import resource_file
             self.flip_settings=str(resource_file(self.cfg['compact_flip']))
+            self.dump_recipe=json.loads(Path(self.flip_settings).read_text())
             self.control.flip_enabled=True
             self.control.early_flip_prepare=self.execution_mode=='impedance'
         recovery=self.cfg.get('prepare_collision_recovery')
@@ -433,7 +437,8 @@ class PicoNode(RuntimeNode):
         if self.control.source!=a.source_id or self.control.seq!=a.seq or previous==(a.source_id,a.seq):return
         if self.head:
             self.head.core.ingest(*pair, now, time.monotonic())
-        allowed=self.control.phase in ('engaging','following') and self.now()>=self.release_until
+        allowed=(self.control.phase in ('engaging','following') or
+                 self.control.phase=='lift_overload' and getattr(self,'lift_retrying',False)) and self.now()>=self.release_until
         publish_started=time.monotonic()
         for i,m in enumerate((a,b)):
             hand_allowed=allowed and (self.control.teleop_mode!='independent_arms' or self.control.squeeze_released[i])
@@ -455,7 +460,7 @@ class PicoNode(RuntimeNode):
                 # Ordinary arm handoff must not erase independent trigger edges.
                 # Keep the arm stream fenced and all global gripper stops intact.
                 gripper_frame=copy(projected)
-                gripper_frame.stop=(m.stop or self.control.phase in ('checking','locked','idle_stop_check','flipping','flip_wait','contact_retracting') or
+                gripper_frame.stop=(m.stop or self.control.phase in ('checking','locked','idle_stop_check','flipping','flip_wait','contact_retracting','lift_overload') or
                     self.control.reason=='FLIP_RELEASED' and self.control.pending is not None or
                     self.control.fault_active or bool(self.control.stop_failure or self.control.recovery_required))
                 self.gripper_projected.publish(gripper_frame)
@@ -734,6 +739,175 @@ class PicoNode(RuntimeNode):
             route=list(plan.route), duration_s=plan.duration)))
         await self.move(intent, dict(zip(plan.names, plan.points[-1])), plan.duration, replay=plan)
         return True
+
+    async def prepare_held_tool(self,intent,flip_return=None):
+        """Plan a synchronized return from the authenticated stopped hold."""
+        from snowbot_teleop.replay import held_prepare_knots
+
+        if self.prepare_positions is None or not self.feedback().stopped:
+            raise RuntimeError('PREPARE_HELD_REQUIRES_PRESET_AND_STOP')
+        hold=await self.prepare_hold_reference(intent)
+        _,measured=self.reading()
+        anchor=hold['positions']
+        timeout=parameters_for(self,'pico')['validation_worker_timeout_s']
+        deadline=time.monotonic()+timeout
+        while not self.validator.ready or self.validator.busy:
+            self.current(intent)
+            if time.monotonic()>=deadline:raise RuntimeError('PICO_PREPARE_VALIDATOR_TIMEOUT')
+            await self.pause()
+        self.validation_result=None
+        target=dict(positions=[self.prepare_positions[n] for n in self.names],via=[])
+        if (flip_return is not None and flip_return.names==self.names and
+                max(abs(anchor[n]-q) for n,q in zip(self.names,flip_return.points[0]))
+                <= self.prepare_position_tolerance):
+            count=max(1,math.ceil(flip_return.duration/.25))
+            target['via']=[list(flip_return.sample(flip_return.duration*k/count))
+                           for k in range(1,count+1)]
+        self.validator.reset_grasp_reference()
+        if not self.validator.submit('plan_loaded_prepare',intent.token,measured,target,
+                reference=[anchor[n] for n in self.names],dt=self.prepare_position_tolerance):
+            raise RuntimeError('PICO_PREPARE_VALIDATOR_BUSY')
+        waypoints=await self.held_prepare_validation(intent,deadline)
+        knots=held_prepare_knots(self.profile,self.names,waypoints,self.cfg['prepare_duration'])
+        await self.prepare_hold_reference(intent,previous=hold)
+        self.check_held_prepare_start(measured)
+        return hold,measured,knots
+
+    async def held_prepare_validation(self,intent,deadline):
+        while self.validation_result is None:
+            self.current(intent)
+            if time.monotonic()>=deadline:raise RuntimeError('PICO_HELD_PREPARE_VALIDATION_TIMEOUT')
+            await self.pause()
+        kind,token,value=self.validation_result
+        self.validation_result=None
+        if token!=intent.token or kind!='result':raise RuntimeError(str(value))
+        return value
+
+    def check_held_prepare_start(self,measured):
+        _,current=self.reading()
+        tolerance=prepare_start_tolerance(self.profile,self.cfg)
+        if any(abs(current[n]-value)>tolerance for n,value in measured.items()):
+            raise RuntimeError('PREPARE_STATE_CHANGED')
+
+    async def execute_held_prepare(self,intent,hold,measured,knots):
+        timing=parameters_for(self,'replay')
+        identifier=uuid.uuid4().hex
+        task='pico_held_prepare_'+identifier
+        execution_instance=hold['instance_id']
+        points=[]
+        for t,q in knots:
+            sec,nanosec=divmod(round(t*1e9),1000000000)
+            points.append(JointTrajectoryPoint(positions=list(q),velocities=[0.]*len(self.names),
+                accelerations=[0.]*len(self.names),time_from_start=Duration(sec=sec,nanosec=nanosec)))
+        mode='prepared_trajectory'+('_impedance' if self.execution_mode=='impedance' else '')
+        layout=dict(schema_version=2,runtime_mode=self.runtime_mode,task_id=task,
+                    profile_hash=self.profile.digest,resource_groups=list(self.groups),
+                    joint_names=list(self.names),valid_for=timing['command_ttl_s'])
+        prepared=MotionCommand(**layout,mode=mode,command_id=identifier,observation_id=execution_instance,
+            expected_revision=hold['revision'],stamp=stamp(self.now()),points=points)
+        response=await self.wait(self.submit.call_async(SubmitMotion.Request(command=prepared)),
+                                 parameters_for(self,'pico')['validation_worker_timeout_s'])
+        self.current(intent)
+        if not response.accepted:raise RuntimeError(response.code)
+        try:
+            deadline=time.monotonic()+parameters_for(self,'pico')['motion_completion_grace_s']
+            while True:
+                self.current(intent)
+                future=self.leases.call_async(Lease.Request(operation='acquire_replay',owner=task,
+                                                            resources=list(self.groups)))
+                self.lease=(future,execution_instance)
+                lease=await self.wait(future)
+                if lease.ok:
+                    self.lease=(lease,execution_instance)
+                    break
+                if lease.lease_id or lease.profile_hash!=self.profile.digest:
+                    raise RuntimeError('PICO_EXECUTION_AUTHORITY_CHANGED')
+                self.lease=None
+                if not lease.code.startswith('WAIT_REST') or time.monotonic()>=deadline:
+                    raise RuntimeError(lease.code)
+                await self.pause()
+            if lease.profile_hash!=self.profile.digest:raise RuntimeError('PICO_EXECUTION_AUTHORITY_CHANGED')
+            while (self.state.instance_id!=execution_instance or not self.state.lease_active
+                   or self.state.lease_epoch!=lease.epoch):
+                self.current(intent)
+                if time.monotonic()>=deadline:raise RuntimeError('PICO_LEASE_FEEDBACK_TIMEOUT')
+                await self.pause()
+            await self.prepare_hold_reference(intent,lease=lease,previous=hold)
+            self.check_held_prepare_start(measured)
+            self.current(intent)
+            await self.stream_held_prepare(intent,layout,identifier,execution_instance,lease,knots[-1][0],timing)
+        finally:
+            await self.release_lease()
+
+    async def stream_held_prepare(self,intent,layout,identifier,instance,lease,duration,timing):
+        started=time.monotonic()
+        deadline=started+duration+timing['start_lead_s']+parameters_for(self,'pico')['motion_completion_grace_s']
+        next_send=next_renew=next_check=started
+        last_check=started
+        check_pending=False
+        send=renew=None
+        sent_at=renewed_at=started
+        while time.monotonic()<deadline:
+            self.current(intent)
+            state,measured=self.reading()
+            now=time.monotonic()
+            if state.instance_id!=instance:
+                raise RuntimeError('PICO_EXECUTION_AUTHORITY_CHANGED')
+            if state.lease_epoch==lease.epoch+1 and not state.lease_active:
+                reply=await self.wait(self.stop_client.call_async(ControlExecution.Request(operation='replay_result',
+                    lease_id=lease.lease_id,epoch=lease.epoch)))
+                if not reply.ok:raise RuntimeError(reply.code)
+                result=json.loads(reply.code)
+                if not result['final']:
+                    await self.pause()
+                    continue
+                if not (result['completed'] and result['stop_confirmed'] and
+                        result['measured_arrival_confirmed']):
+                    raise RuntimeError(result.get('error') or 'PREPARE_HELD_ARRIVAL_UNCONFIRMED')
+                if check_pending:await self.held_prepare_validation(intent,now+self.tool_cfg['feedback_max_age'])
+                _,measured=self.reading()
+                if not self.validator.submit('check_loaded_prepare_feedback',intent.token,measured):
+                    raise RuntimeError('PICO_PREPARE_VALIDATOR_BUSY')
+                await self.held_prepare_validation(intent,now+self.tool_cfg['feedback_max_age'])
+                return
+            if not state.lease_active or state.lease_epoch!=lease.epoch:
+                raise RuntimeError('PICO_EXECUTION_AUTHORITY_CHANGED')
+            if check_pending and self.validation_result is not None:
+                await self.held_prepare_validation(intent,now)
+                check_pending=False
+                last_check=now
+            if now-last_check>=self.tool_cfg['feedback_max_age']:
+                raise RuntimeError('PICO_HELD_PREPARE_FEEDBACK_UNCONFIRMED')
+            if not check_pending and now>=next_check:
+                if not self.validator.submit('check_loaded_prepare_feedback',intent.token,measured):
+                    raise RuntimeError('PICO_PREPARE_VALIDATOR_BUSY')
+                check_pending=True
+                next_check=now+.04
+            if send is not None and send.done():
+                if not send.result().accepted and send.result().code not in ('STOPPING','INVALID_LEASE'):
+                    raise RuntimeError(send.result().code)
+                send=None
+            elif send is not None and now-sent_at>=timing['rpc_timeout_s']:
+                raise RuntimeError('PREPARE_HELD_HEARTBEAT_TIMEOUT')
+            if renew is not None and renew.done():
+                if not renew.result().ok and renew.result().code not in ('STOPPING','INVALID_LEASE'):
+                    raise RuntimeError(renew.result().code)
+                renew=None
+            elif renew is not None and now-renewed_at>=timing['rpc_timeout_s']:
+                raise RuntimeError('PREPARE_HELD_RENEW_TIMEOUT')
+            if state.state!='STOPPING':
+                if send is None and now>=next_send:
+                    command=MotionCommand(**layout,mode='trajectory_heartbeat',command_id=uuid.uuid4().hex,
+                        observation_id=identifier,lease_id=lease.lease_id,epoch=lease.epoch,stamp=stamp(self.now()))
+                    send=self.submit.call_async(SubmitMotion.Request(command=command))
+                    sent_at=now
+                    next_send=now+timing['period_s']
+                if renew is None and now>=next_renew:
+                    renew=self.leases.call_async(Lease.Request(operation='renew',lease_id=lease.lease_id,epoch=lease.epoch))
+                    renewed_at=now
+                    next_renew=now+timing['renewal_period_s']
+            await self.pause()
+        raise RuntimeError('PICO_HELD_PREPARE_TIMEOUT')
 
     async def reset_grasp_reference(self,intent):
         self.current(intent)
@@ -1349,7 +1523,7 @@ class PicoNode(RuntimeNode):
             if time.monotonic()>end:raise RuntimeError('PICO_MODE_FEEDBACK_TIMEOUT')
             await self.pause()
 
-    async def follow(self,intent,*,confirmed_pause=None):
+    async def follow(self,intent,*,confirmed_pause=None,retry_nonce=None):
         self.current(intent)
         state,_=self.reading()
         if confirmed_pause is None:
@@ -1364,8 +1538,9 @@ class PicoNode(RuntimeNode):
                      token=intent.token,canceling=False,future=None)
         self.tool_request=context
         self.release_until=self.now()+.1
-        future=self.tools.send_goal_async(TeleopSession.Goal(task_id='pico_'+self.instance_id,
-            resource_group=self.control.teleop_mode,duration=3600.),
+        task_id='pico_'+self.instance_id if retry_nonce is None else 'pico_retry_'+self.instance_id+'_'+retry_nonce
+        future=self.tools.send_goal_async(TeleopSession.Goal(task_id=task_id,
+            resource_group=self.control.teleop_mode,duration=3600. if retry_nonce is None else 10.),
             feedback_callback=lambda msg:self.tool_feedback(msg,context))
         context['future']=future
         def fence(f):
@@ -1381,6 +1556,19 @@ class PicoNode(RuntimeNode):
         if not self.tool_goal.accepted:self.tool_goal=None;raise RuntimeError('PICO_TOOL_SESSION_REJECTED')
         self.tool_result=self.tool_goal.get_result_async()
         self.current(intent)
+        if retry_nonce is not None:
+            while not self.tool_result.done():
+                self.current(intent)
+                _,_,at_retreat=self.base_retreat.update(self.base.odom_pose(),
+                    self.base.core.stopped(self.now(),time.monotonic()),self.base.core.command[0])
+                if self.base.core.target!=(0.,0.) or not at_retreat:
+                    raise RuntimeError('SHOVEL_LIFT_RETRY_BASE_NOT_STOPPED')
+                await self.pause()
+            code=self.tool_result.result().result.code
+            if code!=LIFT_RETRIED:raise RuntimeError(code)
+            await self.cancel_tool()
+            self.current(intent)
+            return
         end=time.monotonic()+5.
         while time.monotonic()<end:
             self.current(intent)
@@ -1394,6 +1582,63 @@ class PicoNode(RuntimeNode):
             self.tool_phase=msg.feedback.mode
             if self.tool_phase==RETRACTING and self.control.phase in ('engaging','following'):
                 self.control.begin_hard_contact(self.now())
+
+    async def retry_overloaded_lift(self, intent):
+        base=self.base
+        if (not base or not base.writable or not base.cfg['require_feedback']
+                or base.cfg['driver_watchdog_s'] is None):
+            raise RuntimeError('SHOVEL_LIFT_RETREAT_BASE_UNVERIFIED')
+        origin=base.odom_pose()
+        if origin is None or base.core.target!=(0.,0.) or not base.core.stopped(self.now(),time.monotonic()):
+            raise RuntimeError('SHOVEL_LIFT_RETREAT_REQUIRES_STOPPED_BASE')
+        hold=await self.prepare_hold_reference(intent)
+        origin=base.odom_pose()
+        if origin is None or not self.feedback().stopped:
+            raise RuntimeError('SHOVEL_LIFT_RETREAT_REQUIRES_STOPPED_BASE')
+        retreat=BaseRetreat(origin,base.cfg['max_linear_m_s'],base.cfg['linear_acceleration_m_s2'])
+        retreat.hold=hold['positions']
+        self.base_retreat=retreat
+        retreat.result=None
+        deadline=time.monotonic()+6.
+        try:
+            while retreat.result is None:
+                self.current(intent)
+                if time.monotonic()>=deadline:
+                    raise RuntimeError('SHOVEL_LIFT_RETREAT_TIMEOUT')
+                await self.pause()
+            if isinstance(retreat.result,RuntimeError):
+                raise retreat.result
+            self.event('SHOVEL_LIFT_RETREAT_COMPLETE',json.dumps(dict(distance_m=retreat.result,
+                odometry_frame=origin[0],stop_confirmed=True)))
+            self.lift_retrying=True
+            await self.follow(intent,retry_nonce=intent.value)
+        finally:
+            self.base_retreat=None
+            self.lift_retrying=False
+
+    def tick_base_retreat(self, feedback):
+        retreat=getattr(self,'base_retreat',None)
+        if retreat is None or not self.control.pending or self.control.pending.operation!='lift_overload':
+            return None
+        if retreat.result is not None:
+            return 0.
+        base=self.base
+        try:
+            if (not feedback.healthy or not self.handoff_complete or self.state.lease_active
+                    or base.core.target!=(0.,0.) or not base.core.input_fresh(self.now(),time.monotonic())):
+                raise RuntimeError('SHOVEL_LIFT_RETREAT_AUTHORITY_LOST')
+            state,measured=self.reading()
+            if (not joints_at_rest(state.joints,self.names,self.profile.feedback_tolerances['joint_velocity'])
+                    or any(abs(measured[n]-q)>self.profile.feedback_tolerances['joint_position']
+                           for n,q in retreat.hold.items())):
+                raise RuntimeError('SHOVEL_LIFT_RETREAT_ARM_HOLD_LOST')
+            command, distance, arrived=retreat.update(base.odom_pose(),base.core.stopped(self.now(),time.monotonic()),
+                                                      base.core.command[0])
+            if arrived:retreat.result=distance
+            return command
+        except RuntimeError as exc:
+            retreat.result=exc
+            return None
 
     async def recover(self,intent):
         """B rechecks current stop evidence; it never retries motion or enable."""
@@ -1516,6 +1761,8 @@ class PicoNode(RuntimeNode):
                 await self.cancel_tool()
             self.current(intent)
             read_only=intent.operation in ('prepare','confirm_tool','follow','select_mode',*FLIP_STAGES)
+            flip_return=(self.flip_paths.get(FLIP_STAGES[1]) if intent.operation=='prepare'
+                         and getattr(self,'flip_paths',None) else None)
             if intent.operation not in FLIP_STAGES[1:]:
                 self.flip_paths=None
             if intent.operation in FLIP_STAGES:
@@ -1549,8 +1796,19 @@ class PicoNode(RuntimeNode):
                 plan=self.flip_paths[intent.operation]
                 read_only=False
                 await self.move(intent,dict(zip(plan.names,plan.points[-1])),plan.duration,replay=plan,flip_start=flip_start)
+                if intent.operation==FLIP_STAGES[0] and getattr(self,'dump_recipe',None):
+                    from snowbot_teleop.compact_flip import dump_ground_projection
+                    self.dump_ground=dump_ground_projection(self.dump_recipe,self.tool_cfg['input_frame'],
+                        self.base.odom_pose() if self.base else None)
+                    self.event('PICO_DUMP_GROUND_POINT',json.dumps(self.dump_ground))
                 self.flip_identity=(self.state.instance_id,self.state.lease_epoch)
                 if intent.operation==FLIP_STAGES[1]:self.flip_paths=None
+            elif (intent.operation=='prepare' and self.position_contract and not self.simulation and
+                    (getattr(self.control,'load',None)=='held' or
+                     getattr(self.control,'teleop_mode',None)=='bimanual_tool')):
+                prepared=await self.prepare_held_tool(intent,flip_return)
+                read_only=False
+                await self.execute_held_prepare(intent,*prepared)
             elif intent.operation=='prepare':
                 # An explicit A target takes precedence over the library home.
                 if not self.position_contract and self.control.load!='empty':raise RuntimeError('PICO_PREPARE_REQUIRES_EMPTY')
@@ -1599,6 +1857,8 @@ class PicoNode(RuntimeNode):
                         self.current(intent)
             elif intent.operation=='ground_recovery':
                 await self.ground_recovery(intent)
+            elif intent.operation=='lift_overload':
+                await self.retry_overloaded_lift(intent)
             elif intent.operation=='manual_grippers':
                 if (not self.position_ops or self.control.phase!='gripper_control' or
                         not self.control.frames or any(f.grip>=parameters_for(self,'pico')['grip_release_threshold'] for f in self.control.frames)):
@@ -1740,7 +2000,11 @@ class PicoNode(RuntimeNode):
             # Do not let this timer latch its transient pre-target refusal first.
             canceling_capture=(self.control.pending and self.control.pending.operation=='follow' and
                 temporary_capture_refusal(ended.code,ended.accepted_commands))
-            if self.control.phase=='contact_retracting' or ended.code.startswith('SHOVEL_HARD_CONTACT_'):
+            if (self.control.phase=='following' and not self.control.pending and
+                    (nonce:=lift_retry_nonce(ended.code)) is not None):
+                self.control.phase,self.control.reason='lift_overload','SHOVEL_LIFT_RETREAT'
+                self.control.emit('lift_overload',nonce)
+            elif self.control.phase=='contact_retracting' or ended.code.startswith('SHOVEL_HARD_CONTACT_'):
                 self.control.finish_hard_contact(ended.code,self.now())
             elif not canceling_capture:
                 prefix=('PICO_ARMS_SESSION_ENDED:' if self.control.teleop_mode=='independent_arms'
@@ -1768,7 +2032,11 @@ class PicoNode(RuntimeNode):
             self.running=self.executor.create_task(self.perform(intent))
         if self.base:
             base_started=time.monotonic()
-            self.base.tick(self.control, feedback.healthy)
+            automatic=self.tick_base_retreat(feedback)
+            if automatic is None:
+                self.base.tick(self.control, feedback.healthy)
+            else:
+                self.base.tick(self.control, feedback.healthy, automatic_linear=automatic)
             self.tick_work['base_s']=time.monotonic()-base_started
             self.tick_work['base_detail']=getattr(self.base,'tick_work',{})
         if self.head:
@@ -1825,6 +2093,7 @@ class PicoNode(RuntimeNode):
             view.update(self.input_status(self.now()))
             view['stop_diagnostic']=getattr(self,'stop_diagnostic',None)
             view['ground_recovery']=self.ground_recovery_observation
+            view['dump_ground']=getattr(self,'dump_ground',None)
             if self.base:
                 view['base'] = self.base.snapshot()
             if self.head:

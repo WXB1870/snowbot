@@ -2,8 +2,25 @@
 from functools import lru_cache
 import json
 from pathlib import Path
+import math
 
 import numpy as np
+
+
+def dump_ground_projection(recipe, urdf_frame, odometry=None):
+    """Nominal pan-center projection on the URDF's level support plane."""
+    x, y, z = recipe['dump_center_in_base_m']
+    ground_z = recipe['ground']['z_in_base_m']
+    result = dict(urdf_frame=urdf_frame, point_in_urdf_m=[x,y,z],
+                  ground_origin_in_urdf_m=[0.,0.,ground_z],
+                  point_in_ground_m=[x,y,0.], height_above_ground_m=z-ground_z,
+                  odometry_projection=None)
+    if odometry is not None and odometry[1] == urdf_frame:
+        frame, _, stamp, base_x, base_y, yaw = odometry
+        c,s = math.cos(yaw),math.sin(yaw)
+        result['odometry_projection'] = dict(frame=frame, stamp=stamp,
+            xy_m=[base_x+c*x-s*y,base_y+s*x+c*y])
+    return result
 
 
 @lru_cache(maxsize=1)

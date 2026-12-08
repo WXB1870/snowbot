@@ -489,6 +489,10 @@ class PicoControl:
             return
         if self.phase=='contact_retracting':
             return
+        if self.phase=='lift_overload':
+            if not squeeze or any(clutch_changed) or any(states[i] for i in (3, 4, 5, 7)):
+                self.lock('SHOVEL_LIFT_RECOVERY_OPERATOR_INTERRUPTED',now)
+            return
         if self.phase=='ground_recovery':
             if not states[0] or states[4] or states[5] or any(f.grip>=self.settings['grip_release_threshold'] or
                                    f.trigger>=self.settings['trigger_release_threshold'] for f in pair):
@@ -757,6 +761,9 @@ class PicoControl:
             if value=='collision_return':
                 self.fault_active=False;self.fault_acknowledged_at=now
                 self.squeeze_released=[False,False]
+        elif operation=='lift_overload':
+            self.phase,self.reason='tool_standby','SHOVEL_LIFT_RETRY_REACHED'
+            self.squeeze_released=[False,False]
         elif operation=='manual_grippers':
             close_held=self.reason=='GRIPPER_CLOSE_HELD'
             if value[1]=='closed':self.virtual=False
@@ -863,6 +870,9 @@ def loading_guide(view, modes):
         return dict(title='待机输入中断，正在确认停稳',detail='请松开手柄，等待复核完成',key='',step='idle_stop_check')
     if view['phase']=='contact_retracting':
         return dict(title='铲头受阻，正在回缩',detail='回缩目标 5 cm，按 Y 可停止',key='Y',step='contact_retracting')
+    if view['phase']=='lift_overload':
+        return dict(title='抬铲过载',detail='底盘后退 5 cm 后重抬一次，松握或按 Y 停止',
+                    key='Y',step='lift_overload')
     if view['phase']=='locked' and view['reason']=='SHOVEL_HARD_CONTACT_RETRACTED':
         return dict(title='铲头已回缩，控制权暂停',detail='停稳卸载后按右手 B 恢复',key='B',step='contact_locked')
     if view['phase']=='locked' and view['reason'].startswith('SHOVEL_HARD_CONTACT_'):

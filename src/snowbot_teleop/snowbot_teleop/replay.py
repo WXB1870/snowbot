@@ -439,6 +439,26 @@ def replay_follow_limits(config, mode):
     return dict(zip(NAMES, joint_reference_limits(NAMES, default, overrides)))
 
 
+def held_prepare_knots(profile,names,waypoints,min_duration):
+    """Rest-to-rest quintics keep each checked joint line synchronized."""
+    edges=[]
+    for before,after in zip(waypoints,waypoints[1:]):
+        duration=.02
+        for n,a,b in zip(names,before,after):
+            travel=abs(b-a)
+            # Peak derivatives of 10u³ - 15u⁴ + 6u⁵.
+            duration=max(duration,1.875*travel/profile.speed(n),
+                math.sqrt(10/math.sqrt(3)*travel/profile.acceleration(n)),
+                (60*travel/profile.jerk(n))**(1/3))
+        edges.append(1.05*duration)
+    scale=max(1.,min_duration/sum(edges))
+    knots=[(0.,waypoints[0])]
+    for duration,point in zip(edges,waypoints[1:]):
+        elapsed=knots[-1][0]+math.ceil(duration*scale*50)/50
+        knots.append((elapsed,point))
+    return knots
+
+
 
 
 def run_replay(plan, port, *, timing):

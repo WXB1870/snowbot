@@ -7,6 +7,67 @@ import numpy as np
 RETRACT_DISTANCE_M = .05
 RETRACTED = 'SHOVEL_HARD_CONTACT_RETRACTED'
 RETRACTING = 'shovel_contact_retracting'
+LIFT_OVERLOAD = 'SHOVEL_LIFT_OVERLOAD:'
+LIFT_RETRIED = 'SHOVEL_LIFT_RETRY_REACHED'
+
+
+def lift_retry_nonce(code):
+    nonce = code.removeprefix(LIFT_OVERLOAD)
+    if code != nonce and len(nonce) == 32 and all(c in '0123456789abcdef' for c in nonce):
+        return nonce
+    return None
+
+
+class LiftOverload:
+    """Detect downward wrist load only while the requested shovel lift is upward."""
+    def __init__(self, config, model):
+        self.trip_n = config.get('trip_force_n')
+        self.max_age = config['feedback_max_age_s']
+        self.offset = np.asarray(config.get('right_wrist_offset_raw'), dtype=float)
+        self.scale = config.get('right_wrist_scale_n_per_raw')
+        if (type(self.trip_n) not in (int, float) or not math.isfinite(self.trip_n) or self.trip_n <= 0
+                or not 0 < self.max_age <= .25 or self.offset.shape != (3,)
+                or not np.isfinite(self.offset).all() or type(self.scale) not in (int, float)
+                or not math.isfinite(self.scale) or self.scale == 0):
+            raise ValueError('SHOVEL_LIFT_OVERLOAD_REQUIRES_CALIBRATED_THRESHOLD')
+        self.model = model
+
+    def observe(self, joints, wrench, anchor):
+        (_, right), pose = self.model(joints, anchor)
+        force = right[:3, :3] @ ((np.asarray(wrench) - self.offset) * self.scale)
+        return pose, -float(force[2])
+
+    @staticmethod
+    def lifting(pose, target, point):
+        delta = (target-pose) @ np.r_[point, 1.]
+        return delta[2] > max(.005, np.linalg.norm(delta[:2]))
+
+
+class BaseRetreat:
+    """Measure 5 cm along the base's starting heading in one odometry frame."""
+    def __init__(self, pose, max_speed, deceleration):
+        self.origin = pose
+        self.speed = min(.025, max_speed)
+        self.deceleration = deceleration
+
+    def update(self, pose, stopped, commanded_speed):
+        if pose is None or pose[:2] != self.origin[:2] or pose[2] < self.origin[2]:
+            raise RuntimeError('SHOVEL_LIFT_RETREAT_ODOMETRY_UNAVAILABLE')
+        _, _, _, x, y, yaw = pose
+        _, _, _, x0, y0, heading = self.origin
+        dx, dy = x-x0, y-y0
+        distance = -math.cos(heading)*dx-math.sin(heading)*dy
+        lateral = -math.sin(heading)*dx+math.cos(heading)*dy
+        remaining = RETRACT_DISTANCE_M-distance
+        if (abs(lateral) > .01 or abs(math.remainder(yaw-heading, math.tau)) > .05
+                or distance < -.006 or remaining < -.005):
+            raise RuntimeError('SHOVEL_LIFT_RETREAT_OUT_OF_BOUNDS')
+        # Leave room for the velocity ramp and one odometry/command interval.
+        braking = commanded_speed**2/(2*self.deceleration)+abs(commanded_speed)*.04
+        if remaining <= .001 or (not stopped and remaining <= braking):
+            return 0., distance, stopped and abs(remaining) <= .005
+        speed = math.sqrt(self.deceleration * max(0., remaining-.001))
+        return -min(self.speed, speed), distance, False
 
 
 class HardContact:

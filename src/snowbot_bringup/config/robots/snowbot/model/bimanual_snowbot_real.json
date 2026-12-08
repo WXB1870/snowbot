@@ -286,8 +286,11 @@
   "grasp_rotation_tolerance_rad": 0.12217304763960307,
   "tool_gain": 10.0,
   "posture_gain": 0.1,
-  "hierarchical_posture": false,
-  "shared_targets_from_prepare": "../control/teleop.json",
+  "hierarchical_posture": true,
+  "shared_targets": {
+    "body_joint_1": -0.12024642854632103,
+    "body_joint_2": 0.0
+  },
   "shared_target_weight": 0.01,
   "shared_target_gain": 1.0,
   "shared_motion_weight": 0.0011,
@@ -359,6 +362,13 @@
   "hard_contact": {
     "enabled": false,
     "trip_force_n": 200.0
+  },
+  "lift_overload": {
+    "enabled": false,
+    "trip_force_n": null,
+    "right_wrist_offset_raw": null,
+    "right_wrist_scale_n_per_raw": null,
+    "feedback_max_age_s": 0.15
   },
   "measured_joint_limit_tolerance_rad": 0.03490658503988659,
   "ground_recovery": {

@@ -120,7 +120,97 @@ class HardContactTests(unittest.TestCase):
         self.assertEqual(follow.operation, 'follow')
 
 
+class LiftRecoveryTests(unittest.TestCase):
+    def test_signed_vertical_load_and_lift_direction(self):
+        from snowbot_teleop.hard_contact import LiftOverload
+
+        right=np.eye(4)
+        right[:3,:3]=[[0.,0.,1.],[0.,1.,0.],[-1.,0.,0.]]
+        pose=np.eye(4)
+        guard=LiftOverload(dict(trip_force_n=300.,feedback_max_age_s=.1,
+            right_wrist_offset_raw=[0.,0.,0.],right_wrist_scale_n_per_raw=2.),
+            lambda joints,anchor:((pose,right),pose))
+        self.assertEqual(guard.observe({},[180.,20.,900.],pose)[1],360.)
+        self.assertEqual(guard.observe({},[-180.,20.,900.],pose)[1],-360.)
+        target=pose.copy()
+        target[2,3]=.04
+        self.assertTrue(guard.lifting(pose,target,[0.,0.,0.]))
+        target[0,3]=.05
+        self.assertFalse(guard.lifting(pose,target,[0.,0.,0.]))
+
+    def test_retreat_requires_distance_and_rest_in_one_frame(self):
+        from snowbot_teleop.hard_contact import BaseRetreat
+
+        start=('odom','base',1.,3.,4.,np.pi/2)
+        retreat=BaseRetreat(start,.1,.2)
+        self.assertEqual(retreat.update(start,True,0.),(-.025,0.,False))
+        end=('odom','base',2.,3.,3.95,np.pi/2)
+        speed,distance,arrived=retreat.update(end,False,-.02)
+        self.assertEqual(speed,0.)
+        self.assertAlmostEqual(distance,.05)
+        self.assertFalse(arrived)
+        self.assertTrue(retreat.update(end,True,0.)[2])
+        with self.assertRaisesRegex(RuntimeError,'ODOMETRY_UNAVAILABLE'):
+            retreat.update(('map',*end[1:]),True,0.)
+        with self.assertRaisesRegex(RuntimeError,'OUT_OF_BOUNDS'):
+            retreat.update(('odom','base',2.,3.,3.93,np.pi/2),True,0.)
+
+    def test_only_a_stopped_overload_result_can_authorize_one_retry(self):
+        from snowbot_teleop.hard_contact import LIFT_OVERLOAD, lift_retry_nonce
+        nonce='a'*32
+        self.assertEqual(lift_retry_nonce(LIFT_OVERLOAD+nonce),nonce)
+        for suffix in ('',':STOP_UNCONFIRMED'):
+            self.assertIsNone(lift_retry_nonce(LIFT_OVERLOAD+nonce[:18]+suffix))
+        self.assertIsNone(lift_retry_nonce(LIFT_OVERLOAD+nonce+':STOP_UNCONFIRMED'))
+
+    def test_release_of_either_grip_cancels_recovery(self):
+        for hand in (0,1):
+            with self.subTest(hand=hand):
+                rig=Rig(guided=True,dual=True)
+                rig.grips=[1.,1.]
+                rig.step()
+                rig.core.phase='lift_overload'
+                rig.core.emit('lift_overload','token')
+                rig.core.drain()
+                rig.grips[hand]=0.
+                [effect]=rig.step()
+                self.assertEqual(effect.operation,'stop')
+                self.assertEqual(rig.core.reason,'SHOVEL_LIFT_RECOVERY_OPERATOR_INTERRUPTED')
+
+    def test_dump_projection_in_model_and_verified_odometry_frames(self):
+        from snowbot_teleop.compact_flip import dump_ground_projection
+        recipe=dict(dump_center_in_base_m=[1.46,-.90,.40],ground=dict(z_in_base_m=-.2))
+        odom=('odom','car_base_link',1.,2.,3.,np.pi/2)
+        point=dump_ground_projection(recipe,'car_base_link',odom)
+        self.assertEqual(point['point_in_ground_m'],[1.46,-.90,0.])
+        self.assertAlmostEqual(point['height_above_ground_m'],.60)
+        np.testing.assert_allclose(point['odometry_projection']['xy_m'],[2.90,4.46])
+        self.assertIsNone(dump_ground_projection(recipe,'other_base',odom)['odometry_projection'])
+
+
 class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_held_return_never_falls_back_to_unconstrained_path(self):
+        from types import SimpleNamespace as S
+        from unittest.mock import AsyncMock, Mock
+
+        for mode,load in (('independent_arms','held'),('bimanual_tool','unknown')):
+            with self.subTest(mode=mode,load=load):
+                node=self.production('perform')
+                node.position_contract=True
+                node.simulation=False
+                node.control=S(load=load,teleop_mode=mode,complete=Mock(),update_feedback=Mock())
+                node.prepare_held_tool=AsyncMock(side_effect=RuntimeError('PREPARE_TOOL_COUPLING'))
+                node.validate_prepare=AsyncMock()
+                node.cancel_tool=AsyncMock()
+                node.current=Mock()
+                node.now=lambda:1.
+                node.feedback=Mock()
+                node.event=Mock()
+                await node.perform(PicoIntent(1,'prepare'))
+                node.prepare_held_tool.assert_awaited_once()
+                node.validate_prepare.assert_not_called()
+                self.assertFalse(node.control.complete.call_args.args[1])
+
     def test_early_flip_keeps_pending_stop_and_consumes_only_one_x(self):
         for same_frame in (False, True):
             with self.subTest(same_frame=same_frame):
@@ -1132,6 +1222,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         # Execute production methods with ROS/service/process boundaries inert.
         import ast
         from snowbot_hardware.parameters import parameters_for
+        from snowbot_teleop.hard_contact import lift_retry_nonce
         from types import SimpleNamespace as S
         path=Path(find_spec('snowbot_teleop.node').origin)
         node=next(n for n in ast.parse(path.read_text()).body if isinstance(n,ast.ClassDef) and n.name=='PicoNode')
@@ -1139,7 +1230,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         module=ast.Module(body=[ast.ClassDef(name='Actual',bases=[],keywords=[],body=methods,decorator_list=[])],type_ignores=[])
         namespace=dict(json=json,math=__import__('math'),time=S(monotonic=lambda:0.),parameters_for=parameters_for,
             FLIP_STAGES=FLIP_STAGES,PicoFeedback=PicoFeedback,
-            temporary_capture_refusal=temporary_capture_refusal,
+            temporary_capture_refusal=temporary_capture_refusal,lift_retry_nonce=lift_retry_nonce,
             seconds=lambda stamp:stamp.sec+stamp.nanosec*1e-9,
             joints_at_rest=lambda joints,names,tol:all(abs(v)<=tol for n,v in zip(joints.name,joints.velocity) if n in names),
             Trigger=S(Request=lambda:S()),ResetToolReference=S(Request=lambda **kw:S(**kw)),
@@ -1399,7 +1490,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 node=self.production('perform','validate_prepare')
                 node.cfg=load_mode_config(path,'real')
                 node.position_contract=True;node.simulation_demo=False;node.simulation=False;node.unheld_test=False
-                node.control=S(load='held',complete=Mock());node.prepare_position_tolerance=.035
+                node.control=S(load='empty',complete=Mock());node.prepare_position_tolerance=.035
                 node.prepare_positions={'joint':.2};node.names=('joint',);node.tool_cfg={'resource_groups':['arm']}
                 node.profile=S(groups={'arm':['joint']},limits={'joint':(-1.,1.)},feedback_tolerances={'joint_position':.002})
                 node.cancel_tool=AsyncMock();node.current=Mock();node.event=Mock();node.now=lambda:1.
