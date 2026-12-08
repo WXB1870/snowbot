@@ -97,9 +97,11 @@ def assemble(context):
             **{key:value(key,default) for key,default in (
                 ('execution_mode','position'),('gripper_config',''),('parameters_config',''),('vendor_namespace','/'),('arm_receiver_node',''),
                 ('servo_receiver_node',''),('mid_receiver_node',''))})
+    stream_limits={}
     if mode=='real':
         limits={key:value(key,str(default)) for key,default in TARGET_STREAM_LIMIT_DEFAULTS.items()}
-        execution.update(target_stream_limits(limits))
+        stream_limits=target_stream_limits(limits)
+        execution.update(stream_limits)
     if pico and position_contract:
         validate_pico_timing(runtime_parameters,brake_lead_s=runtime_parameters['execution']['target_stream_brake_lead_s'] if mode=='real' else 0.)
     from snowbot_hardware.pdo_reader_trace import adapter_trace_env
@@ -153,7 +155,8 @@ def assemble(context):
     vr['controller_fps'] = input_settings['controller_fps']
     if pico:
         nodes.append(Node(package='snowbot_teleop',executable='pico_control',namespace=ns,output='screen',
-            parameters=[{**common,**model,**ground_parameters,'parameters_config':value('parameters_config'),'tool_config':str(robot.tool_config),
+            parameters=[{**common,**model,**ground_parameters,**stream_limits,
+                         'parameters_config':value('parameters_config'),'tool_config':str(robot.tool_config),
                          'pico_config':pico_config,'device_backend':backend,'recording_enabled':recorder_enabled,
                          'position_contract':position_contract,
                          'execution_mode':execution_mode,

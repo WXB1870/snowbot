@@ -13,6 +13,33 @@ from tools.deployment.deploy import executor_command
 TIMING = dict(period_s=.02, command_ttl_s=.25, renewal_period_s=.5, rpc_timeout_s=.25)
 
 
+class HeldPrepareTimingTests(unittest.TestCase):
+    def test_five_second_curve_keeps_moving_through_intermediate_points(self):
+        from bindu_contracts.profile import Profile
+        from bindu_contracts.resources import package_share
+        from bindu_kinematics.bimanual import time_loaded_prepare
+        from snowbot_hardware.parameters import load_mode_config
+        from snowbot_teleop.replay import check_held_prepare_dynamics
+
+        config=package_share('snowbot_bringup')/'config/robots/snowbot'
+        thor=load_mode_config(config/'control/teleop_thor.json','real')
+        self.assertEqual(thor['held_prepare_duration'],5.)
+        self.assertEqual(thor['prepare_duration'],7.5)
+        profile=Profile.load(config/'model/snowbot_real_position.json')
+        names=('arm_l_joint_1',)
+        points=[[0.],[.3],[.8],[1.]]
+        for velocity in (1.,.12):
+            with self.subTest(velocity=velocity):
+                caps=[[velocity],[4.5],[162.]]
+                knots,_=time_loaded_prepare(points,caps,thor['held_prepare_duration'])
+                check_held_prepare_dynamics(profile,names,knots,caps)
+                self.assertEqual(knots[-1][0]==5.,velocity==1.)
+                self.assertGreaterEqual(knots[-1][0],1./velocity)
+                self.assertEqual(knots[0][2:],([0.],[0.]))
+                self.assertEqual(knots[-1][2:],([0.],[0.]))
+                self.assertGreater(min(knot[2][0] for knot in knots[1:-1]),0.)
+
+
 class Port:
     def __init__(self):
         self.now, self.acquired_at, self.sent, self.stops = 0., None, [], 0

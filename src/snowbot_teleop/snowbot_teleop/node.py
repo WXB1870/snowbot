@@ -90,8 +90,12 @@ class PicoNode(RuntimeNode):
             raise ValueError('PICO_CONFIG_SCHEMA')
         if self.cfg.get('mapping')!=PICO_MAPPING:
             raise ValueError('PICO_CONFIG_RUNTIME_MODE_MISMATCH')
-        from bindu_runtime.teleop_deployment import execution_backend
+        from bindu_runtime.teleop_deployment import execution_backend, TARGET_STREAM_LIMIT_DEFAULTS, target_stream_limits
         self.backend=execution_backend(self.runtime_mode,self.get_parameter('device_backend').value,self.execution_mode)
+        if self.position_contract and not self.simulation:
+            self.trajectory_limits=target_stream_limits({
+                key:self.declare_parameter(key,default,descriptor=ParameterDescriptor(read_only=True)).value
+                for key,default in TARGET_STREAM_LIMIT_DEFAULTS.items()})
         if not self.position_contract and self.backend!='kinematic':
             raise ValueError('PICO_ACTUATOR_BACKEND_UNAVAILABLE:'+self.backend)
         self.tool_cfg=load_tool_config(self.get_parameter('tool_config').value)
@@ -163,6 +167,9 @@ class PicoNode(RuntimeNode):
             raise ValueError('PICO_PREPARE_PRESET_INVALID')
         if not 0 < float(self.cfg['prepare_duration']) <= 60:
             raise ValueError('PICO_PREPARE_DURATION_INVALID')
+        self.held_prepare_duration=float(self.cfg.get('held_prepare_duration',self.cfg['prepare_duration']))
+        if not 0 < self.held_prepare_duration <= 60:
+            raise ValueError('PICO_HELD_PREPARE_DURATION_INVALID')
         self.prepare_position_tolerance=float(self.cfg.get('prepare_position_tolerance_rad',.002))
         if not math.isfinite(self.prepare_position_tolerance) or self.prepare_position_tolerance<=0:
             raise ValueError('PICO_PREPARE_TOLERANCE_INVALID')
@@ -742,7 +749,7 @@ class PicoNode(RuntimeNode):
 
     async def prepare_held_tool(self,intent,flip_return=None):
         """Plan a synchronized return from the authenticated stopped hold."""
-        from snowbot_teleop.replay import held_prepare_knots
+        from snowbot_teleop.replay import check_held_prepare_dynamics
 
         if self.prepare_positions is None or not self.feedback().stopped:
             raise RuntimeError('PREPARE_HELD_REQUIRES_PRESET_AND_STOP')
@@ -756,21 +763,29 @@ class PicoNode(RuntimeNode):
             if time.monotonic()>=deadline:raise RuntimeError('PICO_PREPARE_VALIDATOR_TIMEOUT')
             await self.pause()
         self.validation_result=None
-        target=dict(positions=[self.prepare_positions[n] for n in self.names],via=[])
+        caps=[[min(getattr(self.profile,getter)(name),self.trajectory_limits['trajectory_max_'+field])
+               for name in self.names] for getter,field in (
+                   ('speed','velocity'),('acceleration','acceleration'),('jerk','jerk'))]
+        routes=[[]]
         if (flip_return is not None and flip_return.names==self.names and
                 max(abs(anchor[n]-q) for n,q in zip(self.names,flip_return.points[0]))
                 <= self.prepare_position_tolerance):
-            count=max(1,math.ceil(flip_return.duration/.25))
-            target['via']=[list(flip_return.sample(flip_return.duration*k/count))
-                           for k in range(1,count+1)]
+            routes=[]
+            for duration in (.75*flip_return.duration,flip_return.duration):
+                count=max(1,math.ceil(duration/.25))
+                routes.append([list(flip_return.sample(duration*k/count)) for k in range(1,count+1)])
+        target=dict(positions=[self.prepare_positions[n] for n in self.names],
+                    routes=routes,caps=caps,duration=self.held_prepare_duration)
         self.validator.reset_grasp_reference()
         if not self.validator.submit('plan_loaded_prepare',intent.token,measured,target,
                 reference=[anchor[n] for n in self.names],dt=self.prepare_position_tolerance):
             raise RuntimeError('PICO_PREPARE_VALIDATOR_BUSY')
-        waypoints=await self.held_prepare_validation(intent,deadline)
-        knots=held_prepare_knots(self.profile,self.names,waypoints,self.cfg['prepare_duration'])
+        knots=await self.held_prepare_validation(intent,deadline)
+        check_held_prepare_dynamics(self.profile,self.names,knots,caps)
         await self.prepare_hold_reference(intent,previous=hold)
         self.check_held_prepare_start(measured)
+        self.event('PICO_HELD_PREPARE_TRAJECTORY',json.dumps(dict(
+            requested_duration_s=self.held_prepare_duration,duration_s=knots[-1][0])))
         return hold,measured,knots
 
     async def held_prepare_validation(self,intent,deadline):
@@ -795,10 +810,10 @@ class PicoNode(RuntimeNode):
         task='pico_held_prepare_'+identifier
         execution_instance=hold['instance_id']
         points=[]
-        for t,q in knots:
+        for t,q,v,a in knots:
             sec,nanosec=divmod(round(t*1e9),1000000000)
-            points.append(JointTrajectoryPoint(positions=list(q),velocities=[0.]*len(self.names),
-                accelerations=[0.]*len(self.names),time_from_start=Duration(sec=sec,nanosec=nanosec)))
+            points.append(JointTrajectoryPoint(positions=list(q),velocities=list(v),accelerations=list(a),
+                time_from_start=Duration(sec=sec,nanosec=nanosec)))
         mode='prepared_trajectory'+('_impedance' if self.execution_mode=='impedance' else '')
         layout=dict(schema_version=2,runtime_mode=self.runtime_mode,task_id=task,
                     profile_hash=self.profile.digest,resource_groups=list(self.groups),
