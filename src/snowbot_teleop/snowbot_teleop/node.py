@@ -848,6 +848,7 @@ class PicoNode(RuntimeNode):
                 if time.monotonic()>=deadline:raise RuntimeError('PICO_LEASE_FEEDBACK_TIMEOUT')
                 await self.pause()
             await self.prepare_hold_reference(intent,lease=lease,previous=hold)
+            await self.reset_grasp_reference(intent)
             self.check_held_prepare_start(measured)
             self.current(intent)
             await self.stream_held_prepare(intent,layout,identifier,execution_instance,lease,knots[-1][0],timing)

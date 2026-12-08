@@ -211,6 +211,50 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 node.validate_prepare.assert_not_called()
                 self.assertFalse(node.control.complete.call_args.args[1])
 
+    async def test_held_a_resets_teleop_grasp_before_streaming(self):
+        import uuid
+        from types import SimpleNamespace as S
+        from unittest.mock import AsyncMock, Mock
+
+        for reset_ok in (True,False):
+            with self.subTest(reset_ok=reset_ok):
+                node=self.production('execute_held_prepare')
+                node.execute_held_prepare.__func__.__globals__.update(
+                    uuid=uuid,stamp=lambda value:value,MotionCommand=S,JointTrajectoryPoint=S,
+                    Duration=S,Lease=S(Request=S),SubmitMotion=S(Request=S))
+                node.profile=S(digest='profile');node.groups=('arms',);node.names=('joint',)
+                node.runtime_mode='real';node.execution_mode='impedance'
+                node.now=lambda:1.;node.current=Mock()
+                node.submit=S(call_async=lambda request:S(accepted=True))
+                lease=S(ok=True,epoch=2,profile_hash='profile')
+                node.leases=S(call_async=lambda request:lease)
+                node.wait=AsyncMock(side_effect=lambda reply,*args:reply)
+                node.state=S(instance_id='executor',lease_active=True,lease_epoch=2)
+                node.prepare_hold_reference=AsyncMock()
+                node.check_held_prepare_start=Mock()
+                node.release_lease=AsyncMock()
+                trace=[]
+
+                async def reset(intent):
+                    trace.append('reset')
+                    if not reset_ok:raise RuntimeError('BIMANUAL_REFERENCE_SCOPE_CHANGED')
+
+                async def stream(*args):
+                    trace.append('stream')
+
+                node.reset_grasp_reference=AsyncMock(side_effect=reset)
+                node.stream_held_prepare=AsyncMock(side_effect=stream)
+                args=(PicoIntent(1,'prepare'),dict(instance_id='executor',revision=1),
+                      {'joint':0.},[(0.,[0.],[0.],[0.]),(5.,[.2],[0.],[0.])])
+                if reset_ok:
+                    await node.execute_held_prepare(*args)
+                    self.assertEqual(trace,['reset','stream'])
+                else:
+                    with self.assertRaisesRegex(RuntimeError,'BIMANUAL_REFERENCE_SCOPE_CHANGED'):
+                        await node.execute_held_prepare(*args)
+                    node.stream_held_prepare.assert_not_called()
+                node.release_lease.assert_awaited_once()
+
     def test_early_flip_keeps_pending_stop_and_consumes_only_one_x(self):
         for same_frame in (False, True):
             with self.subTest(same_frame=same_frame):
