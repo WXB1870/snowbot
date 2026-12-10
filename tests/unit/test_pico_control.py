@@ -1805,7 +1805,7 @@ class ScenarioRuntimeTests(unittest.IsolatedAsyncioTestCase):
         r.core.lock(collision,r.now)
         r.core.drain()
         r.complete()
-        self.assertEqual(r.click(1,1),[])
+        r.step()
         self.assertTrue(r.core.collision_return_candidate())
 
         def request_return():
@@ -2844,6 +2844,38 @@ class StateTests(unittest.TestCase):
         r.click(1,1);r.complete()
         self.assertEqual(loading_guide(r.core.snapshot(),r.modes)['title'],'已恢复待命')
         self.assertIsNone(r.core.pending);self.assertEqual(r.step(),[])
+
+    def test_b_can_request_standby_from_a_self_collision_lock(self):
+        r=Rig(load='held',guided=True,dual=True)
+        r.core.collision_return_enabled=True
+        collision='PICO_TOOL_SESSION_ENDED:SELF_COLLISION: body_link_2 / arm_l_link_6 t=0.0'
+        r.core.lock(collision,r.now)
+        [stop]=r.core.drain()
+
+        self.assertIn('按右手 B',r.core.snapshot()['operator_guide']['detail'])
+        self.assertEqual(r.click(1,1),[])
+        self.assertEqual(r.core.pending,stop)
+        self.assertEqual(r.core.reason,'RECOVERY_WAIT_OPERATION')
+        r.complete()
+
+        r.grips[0]=1.
+        self.assertEqual(r.click(1,1),[])
+        self.assertEqual(r.core.reason,'RECOVERY_RELEASE_CONTROLS')
+        self.assertTrue(r.core.collision_return_candidate())
+
+        r.grips[0]=0.
+        [recover]=r.click(1,1)
+        self.assertEqual((recover.operation,recover.value),('recover',None))
+        r.complete(False,'PICO_RECOVERY_STOP_NOT_CONFIRMED')
+        self.assertEqual(r.core.phase,'locked')
+        self.assertEqual(r.core.first_fault['code'],collision)
+        self.assertTrue(r.core.collision_return_candidate())
+
+        [recover]=r.click(1,1)
+        self.assertEqual((recover.operation,recover.value),('recover',None))
+        r.complete()
+        self.assertEqual((r.core.phase,r.core.reason),('standby','RECOVERED_TO_STANDBY'))
+        self.assertEqual(r.step(),[])
 
     def test_b_rechecks_latched_stop_and_restores_standby_only_after_confirmation(self):
         r=Rig();r.core.lock('PICO_STOP_UNCONFIRMED',r.now);r.core.drain();r.complete(False,'PICO_STOP_UNCONFIRMED')

@@ -148,7 +148,9 @@ class PicoControl:
         return (self.collision_return_enabled and self.phase=='locked' and self.fault_active and
                 fault.startswith(('PICO_TOOL_SESSION_ENDED:SELF_COLLISION:',
                                   'PICO_ARMS_SESSION_ENDED:SELF_COLLISION:')) and
-                (self.reason==fault or self.reason.startswith('COLLISION_RETURN_BLOCKED:')) and
+                (self.reason==fault or
+                 self.reason in ('RECOVERY_WAIT_OPERATION','RECOVERY_RELEASE_CONTROLS','RECOVERY_CHECK') or
+                 self.reason.startswith(('COLLISION_RETURN_BLOCKED:','RECOVERY_BLOCKED:'))) and
                 not (self.recovery_required or self.stop_failure or self.request_failure))
 
     def ground_recovery_candidate(self):
@@ -459,8 +461,8 @@ class PicoControl:
         both_released=all(grip_released)
         independent=self.dual_modes and self.teleop_mode=='independent_arms'
         follow_release=both_released if independent else any(grip_released) or any(clutch_changed)
-        if self.collision_return_candidate():
-            # A is the only motion request while a self-collision is latched.
+        if self.collision_return_candidate() and not presses[5]:
+            # A is the only motion request here. B uses the locked stop recheck below.
             return_held=(states[4] and sum(states)==1 and not releases[4] and not any(clutch_changed) and
                          self.rest(now) and all(f.grip<self.settings['grip_release_threshold'] and
                                                f.trigger<self.settings['trigger_release_threshold'] for f in pair))
@@ -525,6 +527,7 @@ class PicoControl:
                     self.phase='ground_recovery';self.emit('ground_recovery')
             else:self.ground_recovery_since=None
             if presses[5]:
+                self.a_since=None
                 if self.pending:
                     self.reason='RECOVERY_WAIT_OPERATION'
                 elif any(f.trigger>=self.settings['trigger_release_threshold'] or
@@ -977,10 +980,11 @@ def loading_guide(view, modes):
             if 'PREPARE_RECOVERY_PENETRATION_LIMIT' in reason:
                 reason='起点重叠超过允许脱离范围'
             return dict(title='自碰撞恢复未通过，保持锁定',
-                        detail=reason+'。现场确认并解除阻碍后，松开再长按 A 复检',
+                        detail=reason+'。停稳后按 B 复核待命，或解除阻碍后松开再长按 A 复检',
                         key='A',step='collision_return_blocked')
-        return dict(title='本体自碰撞，跟随已停止',detail='停稳后松开双侧握把和扳机，再持续按住右手 A 检查回位路径；松开 A 取消回位',
-                    key='A',step='collision_return')
+        return dict(title='本体自碰撞，跟随已停止',
+                    detail='停稳后松开双侧握把和扳机，按右手 B 复核待命。长按 A 检查回位路径，松 A 取消',
+                    key='B',step='collision_return')
     if view.get('phase')=='locked' and view.get('ground_recovery_candidate'):
         return dict(title='误差过大，进入保护',detail='确认适合向上退让，松开双侧握、扳机及 X，再长按左手 X；右手 B 仅复核待命',key='X',step='ground_recovery_request')
     phase, goal = view['phase'], view.get('loading_goal')
