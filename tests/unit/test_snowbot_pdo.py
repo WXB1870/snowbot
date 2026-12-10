@@ -64,6 +64,97 @@ def frame(sample=1, stamp=10., **changes):
 
 
 class SessionSensorBudgetTests(unittest.TestCase):
+    def test_future_servo_timestamp_blocks_tracking_but_can_pause_the_same_session(self):
+        from snowbot_hardware.position_session import PositionSessionDevices, PositionSessionIO
+        from snowbot_hardware.protocol import GROUPS
+        from snowbot_hardware.session import CONTROL_GROUPS, CONTROL_NAMES, SessionHealth, SourceEnvelope
+
+        steady = [20.]
+        devices = PositionSessionDevices.__new__(PositionSessionDevices)
+        devices.node = S(now=lambda: 10., event=lambda *args, **kw: None,
+                         get_logger=lambda: S(warn=lambda *args, **kw: None))
+        devices.health = health = SessionHealth(devices.node.now, lambda: steady[0],
+                                                execution_mode='impedance')
+        devices.identity = lambda *args, **kw: True
+        devices.receivers = {'head': '/servo_node'}
+        devices.envelopes = SourceEnvelope(123, devices.node.now)
+        devices.envelopes.sequence = 69
+        devices.sent = {69: (dict(session=123, middle_instance_id=2, feedback_boot_id=7), 3, 'follow')}
+        devices.target_instance = 3
+        devices.takeover_pending = None
+        devices.source_identity = ('follow', 'lease', 5, 'profile')
+        devices.trajectory_limits = dict(trajectory_max_velocity=1.25, trajectory_max_acceleration=4.5)
+        devices.arm_type = lambda: S(meta=S(), trajectory=S(), command=S())
+        packets = []
+        devices.publishers = {'arms': S(publish=packets.append)}
+        profile = S(name='snowbot_real_position', groups=GROUPS, capabilities={'joint_position'},
+                    limits=dict.fromkeys(CONTROL_NAMES, (-1., 1.)),
+                    speed=lambda _: 1., acceleration=lambda _: 1., jerk=lambda _: 1.)
+        devices.io = io = PositionSessionIO(profile, devices.send, devices.node.now, command_enabled=True)
+        io.session_health = health
+        io.source_motion = None
+        io.targets = dict.fromkeys(CONTROL_NAMES, .1)
+        io.last_feedback.positions.update(io.targets)
+        io.pause_feedback = health.confirmed_hold
+        health.boot, health.sample = 7, 100
+
+        def state(layer, instance, nanoseconds):
+            return S(layer=layer, instance_id=instance, wire_version=5, reference_mode=2,
+                     startup_complete=True, feedback_ready=True,
+                     control_source='topic' if layer == 'upper' else 'impedance',
+                     stop_policy='measured_hold',
+                     header=S(stamp=S(sec=10, nanosec=nanoseconds)))
+
+        health.state('middle', state('middle',2,0))
+        health.state('servo', state('servo',3,0))
+        devices.receive_state('servo','/bindu/position/servo_state','head',state('servo',3,2_049_000))
+        self.assertNotIn('servo',health.states)
+        with self.assertRaisesRegex(RuntimeError,'SNOWBOT_SESSION_LAYER_UNAVAILABLE:servo'):
+            io.read_feedback(10., .01)
+
+        # A newer device instance, expired evidence or unknown publisher must
+        # prevent sending a stop packet just as it prevents sending a target.
+        with patch.object(health,'boot',8), self.assertRaisesRegex(RuntimeError,'PAUSE_AUTHORITY_UNAVAILABLE'):
+            io.sending_hold = True
+            devices.check_ready(CONTROL_GROUPS)
+        steady[0] += .11
+        with self.assertRaisesRegex(RuntimeError,'PAUSE_AUTHORITY_UNAVAILABLE'):
+            devices.check_ready(CONTROL_GROUPS)
+        health.state('servo', state('servo',3,0))
+        devices.receive_state('servo','/bindu/position/servo_state','head',state('servo',4,2_049_000))
+        with self.assertRaisesRegex(RuntimeError,'PAUSE_AUTHORITY_UNAVAILABLE'):
+            devices.check_ready(CONTROL_GROUPS)
+        health.state('servo', state('servo',3,0))
+        devices.receive_state('servo','/bindu/position/servo_state','head',state('servo',3,2_049_000))
+        with patch.object(devices,'identity',side_effect=RuntimeError('SNOWBOT_SESSION_ENDPOINT')):
+            devices.receive_state('servo','/bindu/position/servo_state','head',state('servo',3,2_049_000))
+        with self.assertRaisesRegex(RuntimeError,'PAUSE_AUTHORITY_UNAVAILABLE'):
+            devices.check_ready(CONTROL_GROUPS)
+
+        health.state('servo', state('servo',3,0))
+        devices.receive_state('servo','/bindu/position/servo_state','head',state('servo',3,2_049_000))
+        io.sending_hold = False
+        io.stop()
+        [packet] = packets
+        self.assertEqual((packet.meta.operation,packet.meta.session,packet.meta.sequence),(2,123,70))
+        self.assertEqual((packet.meta.middle_instance_id,packet.meta.feedback_boot_id),(2,7))
+        self.assertEqual(io.pause_request,(123,70,7,100))
+        self.assertIsNone(io.confirmed_stop_targets())
+
+        health.state('upper', state('upper',1,0))
+        health.state('servo', state('servo',3,0))
+        stopped = S(header=state('servo',3,0).header, pdo_age=.001, boot_id=7,
+                    pdo_sample=102, wkc=67, expected_wkc=67, valid_mask=MASK,
+                    position=[.1]*20, speed=[0.]*20, current=[0.]*20, status=[0x27]*20,
+                    sensor_valid_mask=3, session_selected=True, session=123, session_reason=1,
+                    command_sequence=69, hold_valid=True, hold_sample=101,
+                    hold_position=[.1]*16, hold_basis=0, reference_mode=2,
+                    segment_id=70, trajectory_phase=4, reference_valid=True, output_valid=True)
+        health.observe(stopped)
+        self.assertIsNone(io.confirmed_stop_targets())
+        health.observe(S(**{**vars(stopped),'pdo_sample':103,'command_sequence':70}))
+        self.assertEqual(io.confirmed_stop_targets(), dict.fromkeys(CONTROL_NAMES,.1))
+
     def test_small_clock_lead_preserves_pdo_and_layer_freshness(self):
         from snowbot_hardware.session import CONTROL_GROUPS, SessionHealth
         now = 1796107695.5301044

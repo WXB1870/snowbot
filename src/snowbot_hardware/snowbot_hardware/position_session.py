@@ -23,6 +23,7 @@ class PositionSessionIO(SnowbotIO):
     servo_reference = None
     captured_pause_request = None
     pause_ack_completes_stop = True
+    session_health = None
 
     def __init__(self, *args, reference_diagnostic=None, **kwargs):
         super().__init__(*args, **kwargs)
@@ -89,6 +90,12 @@ class PositionSessionIO(SnowbotIO):
         # A hold point is fixed for this PAUSE. Reject a changed acknowledgement;
         # measured drift must never move the expected stopping point.
         return self.pause_targets if targets == self.pause_targets else {}
+
+    def read_feedback(self, now, dt):
+        if self.targets and self.session_health is not None and self.session_health.pause_clock_rejections:
+            layer = next(iter(self.session_health.pause_clock_rejections))
+            raise RuntimeError('SNOWBOT_SESSION_LAYER_UNAVAILABLE:'+layer)
+        return super().read_feedback(now, dt)
 
     def stop(self):
         previous = self.requesting_pause
@@ -169,6 +176,7 @@ class PositionSessionDevices:
                             command_enabled=node.get_parameter('command_enabled').value,
                             simulated=False, check_ready=self.check_ready, check_health=self.check_health,
                             reference_diagnostic=self.reference_diagnostic)
+        self.io.session_health = self.health
         self.io.source_motion = None
         self.io.trajectory_reference = True
         self.io.target_stream = True
@@ -325,6 +333,8 @@ class PositionSessionDevices:
             if message == 'SNOWBOT_SESSION_STATE_INVALID:'+layer:
                 detail = self.health.last_state_rejection[layer]
                 message += ' '+json.dumps(detail, separators=(',', ':'), allow_nan=False)
+            else:
+                self.health.pause_clock_rejections.pop(layer, None)
             self.node.get_logger().warn(message, throttle_duration_sec=1.)
 
     def reference_diagnostic(self, reason, cached_stamp, now):
@@ -523,18 +533,19 @@ class PositionSessionDevices:
             # Keep the known boot/instances and all endpoint/authority checks;
             # the servo still validates its local PDO and the stop trajectory.
             sent = self.sent.get(self.envelopes.sequence)
-            servo = self.health.states.get('servo', (0., None))[1]
-            middle = self.health.states.get('middle', (0., None))[1]
-            if (sent is None or servo is None or middle is None or
-                    servo.instance_id != sent[1] or
-                    middle.instance_id != sent[0]['middle_instance_id'] or
-                    self.health.boot != sent[0]['feedback_boot_id']):
+            servo = self.health.pause_instance('servo')
+            middle = self.health.pause_instance('middle')
+            rejected = self.health.rejected_stale_observation
+            if (sent is None or servo != sent[1] or middle != sent[0]['middle_instance_id'] or
+                    self.health.boot != sent[0]['feedback_boot_id'] or
+                    rejected is not None and rejected.boot_id != self.health.boot):
                 raise RuntimeError('SNOWBOT_PAUSE_AUTHORITY_UNAVAILABLE')
-        else:
-            self.check_health(groups, acquiring=True)
-            for layer, (_, state) in self.health.states.items():
-                if state.reason in ('command_source_discovering', 'command_source_conflict', 'legacy_source_conflict'):
-                    raise RuntimeError('SNOWBOT_COMMAND_ENDPOINT:'+layer+':'+state.reason)
+            return middle, servo
+        self.check_health(groups, acquiring=True)
+        for layer, (_, state) in self.health.states.items():
+            if state.reason in ('command_source_discovering', 'command_source_conflict', 'legacy_source_conflict'):
+                raise RuntimeError('SNOWBOT_COMMAND_ENDPOINT:'+layer+':'+state.reason)
+        return self.health.states['middle'][1].instance_id, self.health.states['servo'][1].instance_id
 
     def log_startup_wait(self, reason, engine, velocity_tolerances=None):
         # A startup can wait indefinitely. Only the first occurrence of each cause is useful.
@@ -733,7 +744,7 @@ class PositionSessionDevices:
         mark('begin')
         # Validate before minting an envelope, so rejected requests cannot renew.
         self._settle_takeover()
-        self.check_ready(groups)
+        middle_instance, servo_instance = self.check_ready(groups)
         mark('ready_checked')
         if set(target) != set(CONTROL_NAMES) or any(not math.isfinite(target[n]) or
                 not self.io.profile.limits[n][0] <= target[n] <= self.io.profile.limits[n][1]
@@ -757,7 +768,7 @@ class PositionSessionDevices:
         metadata = self.envelopes.command(self.io.source_motion, pause=self.io.sending_hold)
         if metadata is None:
             return
-        metadata.update(middle_instance_id=self.health.states['middle'][1].instance_id,
+        metadata.update(middle_instance_id=middle_instance,
                         feedback_boot_id=self.health.boot, feedback_sample=self.health.sample)
         msg = self.arm_type()
         for name, value in metadata.items():
@@ -793,7 +804,7 @@ class PositionSessionDevices:
         msg.command.l_arm_position = [float(target[n]) for n in GROUPS['left_arm']]
         msg.command.r_arm_position = [float(target[n]) for n in GROUPS['right_arm']]
         msg.waist_position = [float(target[n]) for n in GROUPS['waist']]
-        instance = self.health.states['servo'][1].instance_id
+        instance = servo_instance
         self.target_instance = instance
         if metadata['operation'] == 1:
             self.takeover_pending = (dict(metadata), instance)

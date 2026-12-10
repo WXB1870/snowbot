@@ -122,6 +122,7 @@ class SessionHealth:
         self.reference_mode = 2
         self.now, self.steady = now, steady
         self.states, self.received = {}, {}
+        self.pause_clock_rejections = {}
         self.last_state_rejection = {}
         self.last_layer_failure = None
         self.observation = None
@@ -200,14 +201,23 @@ class SessionHealth:
     def state(self, layer, msg):
         stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         now = self.now()
-        invalid = (msg.layer != layer or msg.header.stamp.sec < 0 or
-                not 0 <= msg.header.stamp.nanosec < 1_000_000_000 or
-                not math.isfinite(stamp) or stamp <= 0 or not math.isfinite(now) or
-                now-stamp < -FEEDBACK_CLOCK_SKEW_S)
+        valid_stamp = (msg.layer == layer and msg.header.stamp.sec >= 0 and
+                       0 <= msg.header.stamp.nanosec < 1_000_000_000 and
+                       math.isfinite(stamp) and stamp > 0 and math.isfinite(now))
+        clock_lead = valid_stamp and now-stamp < -FEEDBACK_CLOCK_SKEW_S
+        invalid = not valid_stamp or clock_lead
         previous = self.states.get(layer)
         if not invalid and previous is not None and stamp <= previous[0]:
             return False
         if invalid or now-stamp > .2:
+            # A future stamp is never feedback evidence. A recent message from
+            # the already verified instance can identify the same PAUSE recipient.
+            if (clock_lead and msg.instance_id and msg.instance_id == self.pause_instance(layer) and
+                    msg.startup_complete and msg.feedback_ready and
+                    msg.wire_version == 5 and msg.reference_mode == self.reference_mode):
+                self.pause_clock_rejections[layer] = (msg.instance_id, self.steady())
+            else:
+                self.pause_clock_rejections.pop(layer, None)
             self.last_state_rejection[layer] = dict(
                 message_layer=msg.layer, stamp_sec=msg.header.stamp.sec,
                 stamp_nanosec=msg.header.stamp.nanosec, received_at=now if math.isfinite(now) else None,
@@ -215,9 +225,19 @@ class SessionHealth:
                 startup_complete=msg.startup_complete, feedback_ready=msg.feedback_ready,
                 instance_id=msg.instance_id)
             raise ValueError('SNOWBOT_SESSION_STATE_INVALID:'+layer)
+        self.pause_clock_rejections.pop(layer, None)
         self.states[layer] = stamp, msg
         self.received[layer] = self.steady()
         return True
+
+    def pause_instance(self, layer):
+        current = self.states.get(layer)
+        if current is not None:
+            return current[1].instance_id
+        rejected = self.pause_clock_rejections.get(layer)
+        if rejected is not None and 0 <= self.steady()-rejected[1] <= ROS_FEEDBACK_TIMEOUT_S:
+            return rejected[0]
+        return None
 
     def confirmed_hold(self, request, *, max_age=TARGET_FEEDBACK_MAX_AGE_S):
         """Return the adopted fixed reference, never physical-stop confirmation.
