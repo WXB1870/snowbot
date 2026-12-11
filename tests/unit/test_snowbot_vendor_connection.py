@@ -734,7 +734,8 @@ class DeploymentEntryTests(unittest.TestCase):
         import snowbot_bringup.runtime.snowbot_primitive_replay as module
         library = ROOT/'src/snowbot_bringup/config/robots/snowbot'/library_name/'manifest.json'
         args = S(library=library, tool_id=json.loads(library.read_text())['tool_id'],
-                 from_node=None, output_dir=Path('/unused'), execution_mode='impedance', robot_config=None)
+                 from_node=None, output_dir=Path('/unused'), execution_mode='impedance', robot_config=None,
+                 skip_collision_checks=False)
         with patch('builtins.input', side_effect=choices) as choose, \
                 patch.object(module, 'load_replay_robot', return_value=(object(), {})), \
                 patch.object(module, 'replay_collision_checker'), \
@@ -998,6 +999,20 @@ class DeploymentEntryTests(unittest.TestCase):
         selected,coverage=sched_trace_window(text,5000000000)
         self.assertNotIn('2.900000',selected);self.assertIn('3.100000',selected)
         self.assertIn('5.200000',selected);self.assertEqual(coverage['events'],2)
+
+    def test_collision_override_is_consumed_by_one_full_replay_only(self):
+        from tools.deployment.deploy import ROBOT_CONFIG, replay_commands
+        with tempfile.TemporaryDirectory() as directory:
+            runs = Path(directory)
+            marker = runs/'skip-once'
+            marker.touch()
+            for frontend in ('menu', 'prepare', 'replay', 'replay'):
+                skip = frontend == 'replay' and marker.exists()
+                commands = replay_commands(frontend, ROBOT_CONFIG, runs, 'impedance', 'test', skip_once=marker)
+                self.assertTrue(commands)
+                for command in commands:
+                    self.assertEqual('--skip-collision-checks' in command, skip)
+                self.assertEqual(marker.exists(), frontend != 'replay')
 
     def test_replay_sequence_and_executor_use_same_observed_mode(self):
         from snowbot_hardware.parameters import load_parameters

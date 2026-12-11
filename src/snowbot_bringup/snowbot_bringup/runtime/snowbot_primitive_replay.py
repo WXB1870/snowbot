@@ -32,7 +32,9 @@ def load_replay_robot(robot_config):
     return robot, load_tool_config(robot.tool_config)
 
 
-def replay_collision_checker(robot, tool_config, manifest, library):
+def replay_collision_checker(robot, tool_config, manifest, library, *, skip_collision_checks=False):
+    if skip_collision_checks:
+        return None
     recipe = tool_config['demo']
     override = manifest.get('held_tool_urdf')
     if not (override or recipe.get('collision_pair_policy')):
@@ -273,7 +275,8 @@ def execute(args, plan, *, prepared_tool=None):
                    sample_period_s=timing['period_s'], stage='prepared_reference')
             checker = None
             if not empty_handed:
-                checker = (replay_collision_checker(robot, tool_config, manifest, args.library)
+                checker = (replay_collision_checker(robot, tool_config, manifest, args.library,
+                                                   skip_collision_checks=args.skip_collision_checks)
                            if prepared_tool is None else held_checker)
             if checker is not None:
                 import numpy as np
@@ -292,9 +295,9 @@ def execute(args, plan, *, prepared_tool=None):
             # Slow preparation cannot turn queued observations into current data.
             prepared_at = self.ros()
             wait(lambda: latest['state'][0].stamp.sec+latest['state'][0].stamp.nanosec*1e-9 >= prepared_at, 1.)
-            if checker is not None:
+            if checker is not None or (not empty_handed and args.skip_collision_checks):
                 fresh, _ = self.state()
-                if any(abs(fresh[n]-value) > args.start_tolerance for n,value in context.items()):
+                if any(abs(fresh[n]-value) > args.start_tolerance for n,value in self.collision_context.items()):
                     raise RuntimeError('REPLAY_COLLISION_CONTEXT_CHANGED')
             msg = MotionCommand(schema_version=2, runtime_mode='real', command_id=self.replay_identity,
                 task_id=task, observation_id=getattr(self, 'planning_context', ''),
@@ -380,7 +383,8 @@ def execute(args, plan, *, prepared_tool=None):
             reference = port.nominal_reference() if args.execution_mode == 'impedance' or any(
                 max(robot.profile.limits[n][0]-initial[n], initial[n]-robot.profile.limits[n][1], 0.)
                 > robot.profile.feedback_tolerances['joint_position'] for n in NAMES) else None
-            plan = plan_prepare(args.library, robot, initial, args.speed, reference=reference)
+            plan = plan_prepare(args.library, robot, initial, args.speed, reference=reference,
+                                check_collisions=not args.skip_collision_checks)
             record('prepare_reference', source=plan.start_reference_source,
                    reference_q_rad=dict(zip(NAMES, plan.points[0])))
         else:
@@ -389,7 +393,9 @@ def execute(args, plan, *, prepared_tool=None):
                 plan = plan_from_current(args.library, args.action, anchor, args.speed, args.waist_lead,
                                          args.start_tolerance, hold_s=getattr(args, 'transition_hold_s', None))
                 plan.validate_profile(robot.profile)
-        record('plan', execution_mode=args.execution_mode, tool_present=not empty_handed, route=list(getattr(plan, 'route', (args.action,))), action=args.action, duration_s=plan.duration, speed=plan.speed,
+        record('plan', path_collision_checks_enabled=not args.skip_collision_checks, execution_mode=args.execution_mode,
+               tool_present=not empty_handed, route=list(getattr(plan, 'route', (args.action,))),
+               action=args.action, duration_s=plan.duration, speed=plan.speed,
                profile_hash=robot.profile.digest, tool_id=plan.tool_id, waist_lead_s=plan.waist_lead_s,
                posture_reference_margin_rad=plan.reference_margin_rad)
         result = run_replay(plan, port, timing=timing)
@@ -474,7 +480,8 @@ def interactive_replay(args, parser):
         commands['ready']['4'] = ('Push', 'short_pushed')
         prompts['ready'] = '按已装铲具选择：149.5 cm 输入 1 前推或 2 侧前铲，145 cm 输入 4 前推'
     robot, tool_config = load_replay_robot(args.robot_config)
-    checker = replay_collision_checker(robot, tool_config, manifest, args.library)
+    checker = replay_collision_checker(robot, tool_config, manifest, args.library,
+                                       skip_collision_checks=args.skip_collision_checks)
     while True:
         options = commands[state]
         prompt = prompts[state]
@@ -498,7 +505,8 @@ def interactive_replay(args, parser):
             manifest = short
             items = manifest['transfers'] | manifest['actions']
             node = manifest['preparation']['goal_node']
-            checker = replay_collision_checker(robot, tool_config, manifest, short_library)
+            checker = replay_collision_checker(robot, tool_config, manifest, short_library,
+                                               skip_collision_checks=args.skip_collision_checks)
         if short_mode:
             selected.library = short_library
             selected.tool_id = manifest['tool_id']
@@ -532,6 +540,8 @@ def main(argv=None):
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--execution-mode', choices=('position','impedance'), default='position',
                         help='Must match the already running backend; never switches its mode')
+    parser.add_argument('--skip-collision-checks', action='store_true',
+                        help='Skip replay path CAD checks for this invocation')
     parser.add_argument('--robot-config', type=Path)
     parser.add_argument('--parameters-config', type=Path)
     parser.add_argument('--gripper-config', type=Path)

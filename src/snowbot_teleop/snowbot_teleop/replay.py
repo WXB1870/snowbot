@@ -344,7 +344,7 @@ def plan_from_current(path, action, measured, speed=1., waist_lead_s=None, toler
 
 
 
-def plan_prepare(path, robot, measured, speed=1., *, reference=None):
+def plan_prepare(path, robot, measured, speed=1., *, reference=None, check_collisions=True):
     """Empty-hand entry from measured joints or an authenticated held reference."""
     import numpy as np
     from bindu_execution.interpolation import Curve, State
@@ -406,6 +406,8 @@ def plan_prepare(path, robot, measured, speed=1., *, reference=None):
                   accelerations=tuple(curve.sample(t).a for t in times),
                   curves=((0., duration, duration, 0., tuple((a,a,a,b,b,b) for a,b in zip(before,after))),))
     plan.validate_profile(profile)
+    if not check_collisions:
+        return plan
     recipe = dict(tool['demo'])
     recipe['left_grip_in_tool_m'] = (np.linalg.inv(np.array(tool['left_to_tool']).reshape(4,4)) @
         np.r_[recipe['grip_offset_m'], 1.])[:3].tolist()

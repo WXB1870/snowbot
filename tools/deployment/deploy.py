@@ -1024,7 +1024,7 @@ def executor_command(files, settings, runs, execution_mode, namespace):
             'recording_mode:=compact', 'output:='+str(runs)]
 
 
-def replay_commands(frontend, cfg, runs, execution_mode, stamp, *, files=None, namespace=None):
+def replay_commands(frontend, cfg, runs, execution_mode, stamp, *, files=None, namespace=None, skip_once=None):
     library = (files or {}).get('primitive_library', cfg/'primitive-library/manifest.json')
     common = [sys.executable, '-u', '-m', 'snowbot_bringup.runtime.snowbot_primitive_replay',
               '--library', str(library),
@@ -1040,6 +1040,11 @@ def replay_commands(frontend, cfg, runs, execution_mode, stamp, *, files=None, n
     if frontend in ('replay', 'menu'):
         tool_id = json.loads(library.read_text())['tool_id']
         result.append([*common, '--interactive', '--speed', '1.0', '--tool-id', tool_id, '--output-dir', str(runs)])
+    if frontend == 'replay' and skip_once is not None and skip_once.is_file():
+        skip_once.unlink()
+        print('本次 replay 跳过 Prepare 和持铲轨迹的 CAD 碰撞检查。', flush=True)
+        for command in result:
+            command.append('--skip-collision-checks')
     return result
 
 
@@ -1155,7 +1160,9 @@ def operator(bindu, workspace, frontend, *, home=False, machine_name=None, machi
                                 lambda:rclpy.spin_once(node, timeout_sec=.05), stopped):
                 return 0
             print('EXECUTOR_READY', flush=True)
-            for command in replay_commands(frontend, cfg, runs, mode, stamp, files=files, namespace=namespace):
+            commands = replay_commands(frontend, cfg, runs, mode, stamp, files=files, namespace=namespace,
+                                       skip_once=workspace/'.replay-skip-collision-checks-once')
+            for command in commands:
                 # The interactive client shares this terminal's foreground group.
                 client = subprocess.Popen(command, env=child_env)
                 while client.poll() is None and not stopped.is_set():
