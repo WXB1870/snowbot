@@ -110,6 +110,7 @@ python -m unittest tests.unit.test_pico_control
 | [docs/TODO.md](docs/TODO.md) | 待完成事项 |
 | [docs/底层驱动问题记录.md](docs/底层驱动问题记录.md) | 已知问题、措施与证据 |
 | [docs/位置遥操作修改目标.md](docs/位置遥操作修改目标.md) | 遥操作需求与目标 |
+| [snowbot-agent 方案](../snowbot-agent/docs/扫雪Agent架构与实施计划.md) | Harness、遥操作／回放复用、导航接口、视频状态录制与 VLA 数据准备 |
 | [docs/过程记录/](docs/过程记录/) | 按日期追溯修改和验证 |
 | `artifacts/field/<设备>/<批次>/` | 现场版本回执、日志与分析 |
 | `artifacts/experiments/`、`artifacts/validation/` | 离线实验与软件验证结果 |

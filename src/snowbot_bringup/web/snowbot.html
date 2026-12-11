@@ -497,7 +497,13 @@ function operatorState(p,online,fresh,pcFresh,tracked,execution={}){
     return {...result,status:'正在切换握持',reason:'请求切换为'+target+'，尚未完成确认。',next:p.motion_stopped===true?'等待握持确认，完成后重新接合。':'等待机器人停稳，再确认握持切换。'};
   }
   if(p.phase==='confirming_tool')return {...result,status:'正在检查工具',next:'保持双侧握松开，等待工具就绪。'};
-  if(p.phase==='checking')return {...result,reason:'正在检查手柄输入与关节反馈。',next:'保持双侧握松开，等待连接就绪。'};
+  if(p.phase==='checking'){
+    const checks=p.prepare_checks||{};
+    if(checks.feedback_fresh===true&&checks.motion_stopped===false)return {...result,status:'等待启动停稳',reason:'已收到关节反馈，正在等待启动停稳确认。',next:'保持双侧握松开。'};
+    if(checks.feedback_fresh===true&&checks.motion_stopped===true&&!tracked)return {...result,status:'等待双手柄输入',reason:'启动停稳已确认，尚未收到有效的双手柄输入。',next:'在头显进入 VR，唤醒双手柄并保持松握，左摇杆回中。'};
+    if(checks.feedback_fresh===false&&tracked)return {...result,status:'等待关节反馈',reason:'双手柄已连接，关节反馈尚不可用。',next:'保持双侧握松开。'};
+    return {...result,reason:'正在检查手柄输入与关节反馈。',next:'保持双侧握松开，等待连接就绪。'};
+  }
   if(p.phase==='standby'){
     if(['PREPARE_REQUIRES_EMPTY_AND_RELEASED_SQUEEZE','PREPARE_REQUIRES_STOP_AND_RELEASED_SQUEEZE'].includes(p.reason))return {...result,status:'准备被拒绝',reason:'上次检查：'+(prepareFailures(p.last_prepare_check)||explainReason(p.reason)),next:'排除上述原因后，松开 A 再重新长按。',key:'A'};
     if(p.load_state==='held')return {...result,status:'等待工具确认',next:p.simulation_demo?'保持松握，等待工具检查。':'按既有装夹流程确认工具，再按 B。',key:p.simulation_demo?'':'B'};
