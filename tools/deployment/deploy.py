@@ -300,7 +300,7 @@ def start_vr(bindu, workspace, machine_name, machine, *args, replace=False):
                           [*launch_args, '--run-id', run_id, '--output', str(output)], replace=replace)
 
 
-def assemble(bindu, workspace, *, with_impedance=None):
+def assemble(bindu, workspace, *, with_impedance=None, with_feedback_clock=None):
     from tools.deployment import prepare_position_session as position
     model = ROOT/'src/snowbot_description/urdf/snowbot_control.urdf'
     tool = ROBOT_CONFIG/'model/bimanual_snowbot_real.json'
@@ -314,8 +314,11 @@ def assemble(bindu, workspace, *, with_impedance=None):
     saved = json.loads(identity.read_text()) if identity.exists() else None
     if with_impedance is None:
         with_impedance = bool(saved and saved.get('with_impedance', False))
+    if with_feedback_clock is None:
+        with_feedback_clock = bool(saved and saved.get('with_feedback_clock', False))
     signature = hashlib.sha256((''.join(digest(p) for p in inputs if p.is_file())+
-                                (':impedance' if with_impedance else '')).encode()).hexdigest()
+                                (':impedance' if with_impedance else '')+
+                                (':feedback-clock' if with_feedback_clock else '')).encode()).hexdigest()
     if identity.exists():
         for name, expected in saved['files'].items():
             if not (vendor/name).is_file() or digest(vendor/name) != expected:
@@ -335,7 +338,8 @@ def assemble(bindu, workspace, *, with_impedance=None):
     subprocess.run([sys.executable, str(ROOT/'tools/deployment/prepare_position_session.py'),
                     '--output', str(vendor), '--execution-source', str(native),
                     '--prediction-urdf', str(model), '--prediction-tool', str(tool),
-                    *(['--with-impedance'] if with_impedance else [])],
+                    *(['--with-impedance'] if with_impedance else []),
+                    *(['--with-feedback-clock'] if with_feedback_clock else [])],
                    cwd=ROOT, env=source_environment(bindu), check=True)
     # Leave site-owned parameters intact on rebuilds, including changed recipes.
     config = workspace/'vendor-position.yaml'
@@ -349,7 +353,8 @@ def assemble(bindu, workspace, *, with_impedance=None):
         if (backup/'install').is_dir():
             (backup/'install').rename(vendor/'install')
     identity.write_text(json.dumps(dict(signature=signature, files=files,
-                                        with_impedance=with_impedance), indent=2)+'\n')
+                                        with_impedance=with_impedance,
+                                        with_feedback_clock=with_feedback_clock), indent=2)+'\n')
     return vendor
 
 
@@ -1241,6 +1246,8 @@ def main(argv=None):
                         help='Select machine defaults; prepare/build remember the selection for later runs')
     parser.add_argument('--with-impedance', action='store_const', const=True, default=None,
                         help='Include the impedance backend during prepare/build; subsequent builds retain it')
+    parser.add_argument('--with-feedback-clock', action='store_const', const=True, default=None,
+                        help='Generate the paired monotonic feedback interfaces during prepare/build')
     parser.add_argument('--validate', choices=('rt', 'nominal', 'session', 'all'),
                         help='Run the selected offline impedance check before prepare/build installs software')
     parser.add_argument('--no-impedance', action='store_true', help='Base startup only: select position control')
@@ -1289,7 +1296,8 @@ def main(argv=None):
             raise ValueError('Run prepare once before build')
         require_stopped(bindu)
         with build_stage('assemble'):
-            vendor = assemble(bindu, workspace, with_impedance=options.with_impedance)
+            vendor = assemble(bindu, workspace, with_impedance=options.with_impedance,
+                              with_feedback_clock=options.with_feedback_clock)
         if options.command == 'prepare':
             with build_stage('dependencies'):
                 prepare_ros_dependencies(bindu, vendor, distro)
