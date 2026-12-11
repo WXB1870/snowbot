@@ -120,12 +120,65 @@ class SessionSensorBudgetTests(unittest.TestCase):
         clock = FeedbackClock()
         self.assertTrue(clock.update(2_000_000_000, 9_000_400_000, 9_000_450_000, 2_001_000_000, 7))
         self.assertFalse(clock.update(2_010_000_000, 9_010_500_000, 9_010_600_000, 2_080_000_000, 7))
+        self.assertEqual(clock.last_probe['outcome'], 'rtt_exceeded')
+        self.assertFalse(clock.update(2_020_000_000, 9_020_400_000, 9_020_450_000, 2_044_000_000, 7))
+        self.assertEqual(clock.last_probe['outcome'], 'width_exceeded')
         self.assertFalse(clock.update(1_990_000_000, 8_990_000_000, 8_990_000_000, 1_990_100_000, 7))
         self.assertFalse(clock.update(2_100_000_000, 9_050_400_000, 9_050_450_000, 2_101_000_000, 7))
+        self.assertEqual(clock.last_probe['outcome'], 'clock_discontinuity')
         with self.assertRaisesRegex(ValueError, 'CLOCK_UNCONFIRMED'):
-            clock.max_age(9_001_000_000, 2_001_100_000, 8, budget=.1)
+            clock.age_bounds(9_001_000_000, 2_001_100_000, 8, budget=.1)
         with self.assertRaisesRegex(ValueError, 'CLOCK_UNCONFIRMED'):
-            clock.max_age(9_501_000_000, 2_501_000_001, 7, budget=.1)
+            clock.age_bounds(14_001_000_000, 7_001_000_001, 7, budget=.1)
+
+    def test_wide_clock_reply_refreshes_proof_without_discarding_precision(self):
+        from snowbot_hardware.session import FeedbackClock
+
+        clock = FeedbackClock()
+        self.assertTrue(clock.update(2_000_000_000, 9_000_400_000, 9_000_450_000, 2_001_000_000, 7))
+        self.assertTrue(clock.update(2_100_000_000, 9_107_000_000, 9_107_050_000, 2_107_600_000, 7))
+        self.assertGreater(clock.last_probe['exchange_width_ms'], 7.)
+        self.assertLess(clock.last_probe['bound_width_ms'], 2.)
+        # Past the 3.48 s field interruption. Drift remains part of the age bound.
+        received = 5_607_600_000
+        lower, upper = clock.age_bounds(12_605_600_000, received, 7, budget=.04)
+        self.assertLessEqual(lower, .002)
+        self.assertGreater(upper, .008)
+        self.assertLess(upper, .04)
+        with self.assertRaisesRegex(ValueError, 'CLOCK_OUTSIDE_WINDOW'):
+            clock.age_bounds(12_555_600_000, received, 7, budget=.04)
+
+        # A brief pause in the remote steady clock can still overlap an old
+        # bound when the reply is slow. Keep the new upper bound to avoid
+        # understating the uncertainty of the measured stop interval.
+        self.assertTrue(clock.update(2_200_000_000, 9_199_400_000, 9_199_450_000, 2_207_600_000, 7))
+        lower, upper = clock.age_bounds(9_200_000_000, 2_207_600_000, 7, budget=.04)
+        self.assertLessEqual(lower, .0066)
+        self.assertGreaterEqual(upper, .0066)
+
+    def test_clock_probe_retries_a_missing_reply_at_the_next_poll(self):
+        from snowbot_hardware.position_session import PositionSessionDevices
+        from snowbot_hardware.session import FeedbackClock
+
+        devices = PositionSessionDevices.__new__(PositionSessionDevices)
+        now = [2_000_000_000]
+        devices.health = S(monotonic_ns=lambda: now[0], feedback_clock=FeedbackClock())
+        callback = []
+        old, new = S(add_done_callback=callback.append), S(add_done_callback=callback.append)
+        pending = iter((old, new))
+        discarded = []
+        devices.clock_client = S(service_is_ready=lambda: True, call_async=lambda _: next(pending),
+                                 remove_pending_request=discarded.append)
+        devices.clock_pending = None
+        devices.clock_request = object
+        devices.probe_feedback_clock()
+        now[0] += 100_000_000
+        devices.probe_feedback_clock()
+        self.assertEqual(discarded, [old])
+        self.assertEqual(devices.clock_pending, (new, now[0]))
+        self.assertEqual(devices.health.feedback_clock.last_probe['outcome'], 'reply_timeout')
+        devices.receive_feedback_clock(old)
+        self.assertEqual(devices.clock_pending, (new, now[0]))
 
     def test_future_servo_timestamp_blocks_tracking_but_can_pause_the_same_session(self):
         from snowbot_hardware.position_session import PositionSessionDevices, PositionSessionIO

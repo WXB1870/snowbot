@@ -212,9 +212,6 @@ class PositionSessionDevices:
         self.io.prepare_replay = self.prepare_replay
         self.io.stop_confirmation_window = self.runtime_parameters['execution']['stop_confirmation_window_s']
         self.io.stop_confirmation_max_gap = TARGET_FEEDBACK_MAX_AGE_S
-        if clock is not None:
-            # A new lower-bound projection can understate the true gap.
-            self.io.stop_confirmation_max_gap -= clock.projection_uncertainty(ROS_FEEDBACK_TIMEOUT_S)
         self.io.stop_requires_arrival = False
         self.startup_hold_state = ('waiting' if self.io.command_enabled else 'disabled')
         self.startup_home = node.declare_parameter('startup_home', os.environ.get('SNOWBOT_STARTUP_HOME') == '1',
@@ -244,13 +241,16 @@ class PositionSessionDevices:
 
     def probe_feedback_clock(self):
         sent = self.health.monotonic_ns()
+        clock = self.health.feedback_clock
         if self.clock_pending is not None:
             previous, started = self.clock_pending
-            if sent - started <= self.health.feedback_clock.max_calibration_age_ns:
+            if sent - started <= clock.max_exchange_duration_ns:
                 return
             self.clock_pending = None
             self.clock_client.remove_pending_request(previous)
+            clock.last_probe = dict(outcome='reply_timeout', elapsed_ms=(sent-started)*1e-6)
         if self.clock_client.service_is_ready():
+            sent = self.health.monotonic_ns()
             future = self.clock_client.call_async(self.clock_request())
             self.clock_pending = future, sent
             future.add_done_callback(self.receive_feedback_clock)
@@ -261,11 +261,12 @@ class PositionSessionDevices:
             return
         _, sent = self.clock_pending
         self.clock_pending = None
+        clock = self.health.feedback_clock
         if future.cancelled() or future.exception() is not None:
+            clock.last_probe = dict(outcome='client_error', elapsed_ms=(received-sent)*1e-6)
             return
         reply = future.result()
-        self.health.feedback_clock.update(sent, reply.received_steady_ns,
-                                         reply.replied_steady_ns, received, reply.boot_id)
+        clock.update(sent, reply.received_steady_ns, reply.replied_steady_ns, received, reply.boot_id)
 
     def read_held_reference(self, request, reply):
         """Read the confirmed PAUSE point without acquiring or sending anything."""
@@ -436,7 +437,12 @@ class PositionSessionDevices:
                         'right': float(msg.current[15])}, stamp)
                 except ValueError as exc:
                     self.grippers.core.invalid = str(exc)
-            self.io.observe(q, v, stamp, self.node.now(), sample=msg.pdo_sample)
+            updated = self.io.observe(q, v, stamp, self.node.now(), sample=msg.pdo_sample)
+            if updated and self.health.feedback_clock is not None:
+                # The actual gap can exceed the gap between the two lower-bound
+                # timestamps by at most the current sample's uncertainty.
+                self.io.stop_confirmation_max_gap = max(
+                    0., TARGET_FEEDBACK_MAX_AGE_S - self.health.measurement_uncertainty)
             if msg.session_selected and msg.session == self.envelopes.session:
                 self.takeover_previous_hold = None
             self.io.servo_reference = None

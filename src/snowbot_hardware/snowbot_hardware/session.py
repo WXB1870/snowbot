@@ -79,62 +79,71 @@ def decode_observation(msg, now, *, publication_age=None):
 
 
 class FeedbackClock:
-    """Bound remote steady timestamps using one four-timestamp exchange."""
+    """Bound remote steady timestamps using successive four-timestamp exchanges."""
 
-    # A delayed calibration is discarded. Offset uncertainty also grows with
-    # time so one good exchange cannot authorize feedback indefinitely.
-    max_exchange_ns = 4_000_000
-    max_exchange_duration_ns = 20_000_000
-    max_calibration_age_ns = 500_000_000
+    max_exchange_ns = 20_000_000
+    max_exchange_duration_ns = 50_000_000
+    max_calibration_age_ns = 5_000_000_000
     # Covers rate corrections on either host with additional oscillator margin.
     relative_rate_ppm = 2_000
 
     def __init__(self):
         self.calibration = None
+        self.last_probe = None
 
     @classmethod
     def drift_ns(cls, elapsed_ns):
         return (elapsed_ns * cls.relative_rate_ppm + 999_999) // 1_000_000
 
     def update(self, sent, remote_received, remote_replied, received, boot):
-        if not (boot and 0 < sent <= received and 0 < remote_received <= remote_replied
-                and received - sent <= self.max_exchange_duration_ns):
+        elapsed = received - sent
+        probe = self.last_probe = dict(rtt_ms=elapsed * 1e-6, outcome='invalid_timestamps')
+        if not (boot and 0 < sent <= received and 0 < remote_received <= remote_replied):
             return False
-        if self.calibration is not None and sent <= self.calibration[1]:
+        if elapsed > self.max_exchange_duration_ns:
+            probe['outcome'] = 'rtt_exceeded'
+            return False
+        if self.calibration is not None and (sent <= self.calibration[1] or received < self.calibration[2]):
+            probe['outcome'] = 'out_of_order'
             return False
         # By causality, remote reception follows local send, and local
         # reception follows remote reply. Include drift during the exchange.
-        drift = self.drift_ns(received - sent)
+        drift = self.drift_ns(elapsed)
         low = sent - remote_received - drift
         high = received - remote_replied + drift
+        probe['exchange_width_ms'] = (high - low) * 1e-6
         if not 0 <= high - low <= self.max_exchange_ns:
+            probe['outcome'] = 'width_exceeded'
             return False
         if self.calibration is not None and boot == self.calibration[0]:
-            _, previous_sent, _, previous_low, previous_high = self.calibration
-            drift = self.drift_ns(received - previous_sent)
-            if high < previous_low - drift or low > previous_high + drift:
-                return False  # Clock discontinuity, including a suspended peer.
+            _, _, previous_received, previous_low, previous_high = self.calibration
+            drift = self.drift_ns(received - previous_received)
+            # Preserve the age bound across slow requests. Use the new upper
+            # endpoint for measured gaps because a paused remote steady clock
+            # can increase the offset, even if the intervals still overlap.
+            low = max(low, previous_low - drift)
+            if low > high or low > previous_high + drift:
+                probe['outcome'] = 'clock_discontinuity'
+                return False
         self.calibration = boot, sent, received, low, high
+        probe.update(outcome='accepted', bound_width_ms=(high - low)*1e-6)
         return True
 
-    def max_age(self, remote_stamp, received, boot, *, budget):
+    def age_bounds(self, remote_stamp, received, boot, *, budget):
+        """Return the lower and upper bounds on age in the receiver's clock."""
         calibration = self.calibration
         if calibration is None or remote_stamp <= 0 or boot != calibration[0]:
             raise ValueError('SNOWBOT_FEEDBACK_CLOCK_UNCONFIRMED')
-        _, sent, measured, low, high = calibration
+        _, _, measured, low, high = calibration
         if not 0 <= received - measured <= self.max_calibration_age_ns:
             raise ValueError('SNOWBOT_FEEDBACK_CLOCK_UNCONFIRMED')
         # Extrapolate back by the full admissible feedback age. Anything
         # older than that interval will also fail the maximum-age check.
-        drift = self.drift_ns(received - sent + round(budget * 1e9))
+        drift = self.drift_ns(received - measured + round(budget * 1e9))
         earliest, latest = remote_stamp + low - drift, remote_stamp + high + drift
         if earliest > received or received - latest > budget * 1e9:
             raise ValueError('SNOWBOT_FEEDBACK_CLOCK_OUTSIDE_WINDOW')
-        return (received - earliest) * 1e-9
-
-    def projection_uncertainty(self, budget):
-        horizon = self.max_calibration_age_ns + self.max_exchange_duration_ns + round(budget * 1e9)
-        return (self.max_exchange_ns + 2*self.drift_ns(horizon))*1e-9
+        return (received - latest) * 1e-9, (received - earliest) * 1e-9
 
 
 class PdoDeliveryWindow:
@@ -198,6 +207,7 @@ class SessionHealth:
         self.rejected_stale_observation = None
         self.stale_read_reported = False
         self.measurement_stamp = 0.
+        self.measurement_uncertainty = 0.
         self.boot = self.sample = 0
         self.progress = None
         self.progress_gap_reported = False
@@ -210,6 +220,8 @@ class SessionHealth:
         """Read-only timing evidence; format the bounded history only on failure."""
         now, steady = self.now(), self.steady()
         obs = self.observation
+        clock = self.feedback_clock
+        proof = None if clock is None else clock.calibration
         return dict(now_ros=now, now_steady=steady, limit_ms=ROS_FEEDBACK_TIMEOUT_S*1000,
             pdo_sample=self.sample, progress_age_ms=None if self.progress is None else (steady-self.progress)*1000,
             source_age_ms=None if obs is None else (now-(obs.header.stamp.sec+obs.header.stamp.nanosec*1e-9))*1000,
@@ -220,6 +232,9 @@ class SessionHealth:
             output_valid=None if obs is None else getattr(obs, 'output_valid', None),
             wkc=None if obs is None else obs.wkc, expected_wkc=None if obs is None else obs.expected_wkc,
             invalid=self.invalid, callback_count=self.observation_callback_count,
+            clock_probe=None if clock is None else clock.last_probe,
+            clock_proof_age_ms=None if proof is None else (self.monotonic_ns()-proof[2])*1e-6,
+            measurement_uncertainty_ms=self.measurement_uncertainty*1000,
             callback_receive_age_ms=None if not self.observation_callbacks else (steady-self.observation_callbacks[-1][0])*1000,
             callbacks=[dict(entered=t[0], finished=t[1], pdo_sample=t[2], source_stamp=t[3],
                 pdo_age_ms=t[4]*1000, identity_ms=t[5]*1000, duration_ms=(t[1]-t[0])*1000,
@@ -246,8 +261,10 @@ class SessionHealth:
             if self.feedback_clock is not None and self.boot and msg.boot_id != self.boot:
                 raise ValueError('SNOWBOT_SERVO_RESTART_RECONNECT_REQUIRED')
             seen = self.monotonic_ns() if self.feedback_clock is not None else None
-            publication_age = (None if seen is None else self.feedback_clock.max_age(
-                msg.published_steady_ns, seen, msg.boot_id, budget=ROS_FEEDBACK_TIMEOUT_S))
+            publication_age = None
+            if seen is not None:
+                lower_age, publication_age = self.feedback_clock.age_bounds(
+                    msg.published_steady_ns, seen, msg.boot_id, budget=ROS_FEEDBACK_TIMEOUT_S)
             result = decode_observation(msg, checked_ros, publication_age=publication_age)
             if self.boot and msg.boot_id != self.boot:
                 raise ValueError('SNOWBOT_SERVO_RESTART_RECONNECT_REQUIRED')
@@ -265,6 +282,7 @@ class SessionHealth:
                 if seen is not None:
                     self.observation_steady = seen, publication_age + msg.pdo_age
                     self.measurement_stamp = result[2]
+                    self.measurement_uncertainty = publication_age - lower_age
             self.boot, self.sample = msg.boot_id, msg.pdo_sample
             self.observation = msg
             if seen is None:
@@ -293,7 +311,7 @@ class SessionHealth:
             seen = self.monotonic_ns()
             stamp = msg.published_steady_ns
             try:
-                source_age = self.feedback_clock.max_age(stamp, seen, msg.feedback_boot_id, budget=.2)
+                _, source_age = self.feedback_clock.age_bounds(stamp, seen, msg.feedback_boot_id, budget=.2)
             except ValueError as exc:
                 source_age = math.inf
                 missing_clock = (str(exc) == 'SNOWBOT_FEEDBACK_CLOCK_UNCONFIRMED'
