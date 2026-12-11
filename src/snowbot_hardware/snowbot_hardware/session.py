@@ -52,11 +52,15 @@ def checked_execution_state(msg, now, received, steady, profile_hash, *, owned=F
     return q, v
 
 
-def decode_observation(msg, now):
+def decode_observation(msg, now, *, publication_age=None):
     if msg.header.stamp.sec < 0 or not 0 <= msg.header.stamp.nanosec < 1_000_000_000:
         raise ValueError('SNOWBOT_OBSERVATION_STAMP')
     stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-    publication_age = now - stamp
+    if publication_age is None:
+        publication_age = now - stamp
+    else:
+        # A verified upper bound in the receiver's clock domain.
+        stamp = now - publication_age
     if (not msg.boot_id or not msg.pdo_sample or
             not -FEEDBACK_CLOCK_SKEW_S <= publication_age <= ROS_FEEDBACK_TIMEOUT_S or
             not 0 <= msg.pdo_age <= PDO_MAX_AGE_S or
@@ -72,6 +76,65 @@ def decode_observation(msg, now):
             q[name], v[name] = msg.position[i], msg.speed[i]
     # A small lead must not make the PDO measurement newer than its local receipt.
     return q, v, min(stamp, now)-msg.pdo_age
+
+
+class FeedbackClock:
+    """Bound remote steady timestamps using one four-timestamp exchange."""
+
+    # A delayed calibration is discarded. Offset uncertainty also grows with
+    # time so one good exchange cannot authorize feedback indefinitely.
+    max_exchange_ns = 4_000_000
+    max_exchange_duration_ns = 20_000_000
+    max_calibration_age_ns = 500_000_000
+    # Covers rate corrections on either host with additional oscillator margin.
+    relative_rate_ppm = 2_000
+
+    def __init__(self):
+        self.calibration = None
+
+    @classmethod
+    def drift_ns(cls, elapsed_ns):
+        return (elapsed_ns * cls.relative_rate_ppm + 999_999) // 1_000_000
+
+    def update(self, sent, remote_received, remote_replied, received, boot):
+        if not (boot and 0 < sent <= received and 0 < remote_received <= remote_replied
+                and received - sent <= self.max_exchange_duration_ns):
+            return False
+        if self.calibration is not None and sent <= self.calibration[1]:
+            return False
+        # By causality, remote reception follows local send, and local
+        # reception follows remote reply. Include drift during the exchange.
+        drift = self.drift_ns(received - sent)
+        low = sent - remote_received - drift
+        high = received - remote_replied + drift
+        if not 0 <= high - low <= self.max_exchange_ns:
+            return False
+        if self.calibration is not None and boot == self.calibration[0]:
+            _, previous_sent, _, previous_low, previous_high = self.calibration
+            drift = self.drift_ns(received - previous_sent)
+            if high < previous_low - drift or low > previous_high + drift:
+                return False  # Clock discontinuity, including a suspended peer.
+        self.calibration = boot, sent, received, low, high
+        return True
+
+    def max_age(self, remote_stamp, received, boot, *, budget):
+        calibration = self.calibration
+        if calibration is None or remote_stamp <= 0 or boot != calibration[0]:
+            raise ValueError('SNOWBOT_FEEDBACK_CLOCK_UNCONFIRMED')
+        _, sent, measured, low, high = calibration
+        if not 0 <= received - measured <= self.max_calibration_age_ns:
+            raise ValueError('SNOWBOT_FEEDBACK_CLOCK_UNCONFIRMED')
+        # Extrapolate back by the full admissible feedback age. Anything
+        # older than that interval will also fail the maximum-age check.
+        drift = self.drift_ns(received - sent + round(budget * 1e9))
+        earliest, latest = remote_stamp + low - drift, remote_stamp + high + drift
+        if earliest > received or received - latest > budget * 1e9:
+            raise ValueError('SNOWBOT_FEEDBACK_CLOCK_OUTSIDE_WINDOW')
+        return (received - earliest) * 1e-9
+
+    def projection_uncertainty(self, budget):
+        horizon = self.max_calibration_age_ns + self.max_exchange_duration_ns + round(budget * 1e9)
+        return (self.max_exchange_ns + 2*self.drift_ns(horizon))*1e-9
 
 
 class PdoDeliveryWindow:
@@ -117,10 +180,14 @@ class GripperFeedbackDelayed(RuntimeError):
 
 
 class SessionHealth:
-    def __init__(self, now, steady=time.monotonic, *, execution_mode="position", on_stale=None):
+    def __init__(self, now, steady=time.monotonic, *, execution_mode="position", on_stale=None,
+                 feedback_clock=None, monotonic_ns=time.monotonic_ns):
         self.execution_mode = execution_mode
         self.reference_mode = 2
         self.now, self.steady = now, steady
+        self.feedback_clock, self.monotonic_ns = feedback_clock, monotonic_ns
+        self.observation_steady = None
+        self.state_steady = {}
         self.states, self.received = {}, {}
         self.pause_clock_rejections = {}
         self.last_state_rejection = {}
@@ -176,17 +243,32 @@ class SessionHealth:
         self.rejected_stale_observation = None
         self.stale_read_reported = False
         try:
-            result = decode_observation(msg, checked_ros)
+            if self.feedback_clock is not None and self.boot and msg.boot_id != self.boot:
+                raise ValueError('SNOWBOT_SERVO_RESTART_RECONNECT_REQUIRED')
+            seen = self.monotonic_ns() if self.feedback_clock is not None else None
+            publication_age = (None if seen is None else self.feedback_clock.max_age(
+                msg.published_steady_ns, seen, msg.boot_id, budget=ROS_FEEDBACK_TIMEOUT_S))
+            result = decode_observation(msg, checked_ros, publication_age=publication_age)
             if self.boot and msg.boot_id != self.boot:
                 raise ValueError('SNOWBOT_SERVO_RESTART_RECONNECT_REQUIRED')
             if msg.pdo_sample < self.sample:
                 raise ValueError('SNOWBOT_PDO_SEQUENCE')
+            if seen is not None and msg.pdo_sample == self.sample:
+                # A re-publication can neither renew a measurement proof nor
+                # replace that sample's hold and fault evidence.
+                if self.invalid:
+                    raise ValueError(self.invalid)
+                return result[0], result[1], self.measurement_stamp
             if msg.pdo_sample > self.sample:
                 self.progress = self.steady()
                 self.progress_gap_reported = False
+                if seen is not None:
+                    self.observation_steady = seen, publication_age + msg.pdo_age
+                    self.measurement_stamp = result[2]
             self.boot, self.sample = msg.boot_id, msg.pdo_sample
             self.observation = msg
-            self.measurement_stamp = result[2]
+            if seen is None:
+                self.measurement_stamp = result[2]
             self.invalid = ''
             self.messages['servo'] = dict(operation_enabled_mask=sum(
                 1 << i for i, status in enumerate(msg.status) if status & 4))
@@ -204,29 +286,46 @@ class SessionHealth:
         valid_stamp = (msg.layer == layer and msg.header.stamp.sec >= 0 and
                        0 <= msg.header.stamp.nanosec < 1_000_000_000 and
                        math.isfinite(stamp) and stamp > 0 and math.isfinite(now))
-        clock_lead = valid_stamp and now-stamp < -FEEDBACK_CLOCK_SKEW_S
-        invalid = not valid_stamp or clock_lead
         previous = self.states.get(layer)
-        if not invalid and previous is not None and stamp <= previous[0]:
+        seen = None
+        missing_clock = False
+        if self.feedback_clock is not None and valid_stamp:
+            seen = self.monotonic_ns()
+            stamp = msg.published_steady_ns
+            try:
+                source_age = self.feedback_clock.max_age(stamp, seen, msg.feedback_boot_id, budget=.2)
+            except ValueError as exc:
+                source_age = math.inf
+                missing_clock = (str(exc) == 'SNOWBOT_FEEDBACK_CLOCK_UNCONFIRMED'
+                                 and self.boot and msg.feedback_boot_id == self.boot)
+        else:
+            source_age = now - stamp
+        clock_lead = valid_stamp and self.feedback_clock is None and source_age < -FEEDBACK_CLOCK_SKEW_S
+        invalid = not valid_stamp or clock_lead
+        if not invalid and not missing_clock and previous is not None and stamp <= previous[0]:
             return False
-        if invalid or now-stamp > .2:
-            # A future stamp is never feedback evidence. A recent message from
-            # the already verified instance can identify the same PAUSE recipient.
-            if (clock_lead and msg.instance_id and msg.instance_id == self.pause_instance(layer) and
+        if invalid or source_age > .2:
+            # Clock-rejected state can only identify a known PAUSE recipient.
+            pause_allowed = clock_lead or (missing_clock and
+                0 <= self.steady() - self.received.get(layer, -math.inf) <= ROS_FEEDBACK_TIMEOUT_S)
+            if (pause_allowed and msg.instance_id and msg.instance_id == self.pause_instance(layer) and
                     msg.startup_complete and msg.feedback_ready and
                     msg.wire_version == 5 and msg.reference_mode == self.reference_mode):
-                self.pause_clock_rejections[layer] = (msg.instance_id, self.steady())
+                verified = self.steady() if clock_lead else self.received[layer]
+                self.pause_clock_rejections[layer] = msg.instance_id, verified
             else:
                 self.pause_clock_rejections.pop(layer, None)
             self.last_state_rejection[layer] = dict(
                 message_layer=msg.layer, stamp_sec=msg.header.stamp.sec,
                 stamp_nanosec=msg.header.stamp.nanosec, received_at=now if math.isfinite(now) else None,
-                source_age_ms=(now-stamp)*1000 if math.isfinite(now-stamp) else None,
+                source_age_ms=source_age*1000 if math.isfinite(source_age) else None,
                 startup_complete=msg.startup_complete, feedback_ready=msg.feedback_ready,
                 instance_id=msg.instance_id)
             raise ValueError('SNOWBOT_SESSION_STATE_INVALID:'+layer)
         self.pause_clock_rejections.pop(layer, None)
         self.states[layer] = stamp, msg
+        if seen is not None:
+            self.state_steady[layer] = seen, source_age
         self.received[layer] = self.steady()
         return True
 
@@ -304,23 +403,37 @@ class SessionHealth:
             raise RuntimeError('SNOWBOT_PDO_NOT_ADVANCING')
         obs = self.observation
         checked_ros = self.now()
-        if not (self.measurement_stamp+obs.pdo_age <= checked_ros <=
-                self.measurement_stamp+max_age):
+        if not self.measurement_fresh(max_age, checked_ros):
             if not self.stale_read_reported:
                 self.stale_read_reported = True
                 self._report_stale('read_cached', obs, checked_ros)
             raise RuntimeError('SNOWBOT_PDO_STALE')
         return obs
 
+    def measurement_fresh(self, max_age, checked_ros):
+        if self.feedback_clock is not None:
+            if self.observation_steady is None:
+                return False
+            seen, age = self.observation_steady
+            elapsed = (self.monotonic_ns() - seen)*1e-9
+            return elapsed >= 0 and age + elapsed <= max_age
+        return self.measurement_stamp+self.observation.pdo_age <= checked_ros <= self.measurement_stamp+max_age
+
     def require_gripper_freshness(self):
         """Additional command-age limit after validating the PDO observation."""
-        if (self.now()-self.measurement_stamp > GRIPPER_FEEDBACK_MAX_AGE_S or
+        now = self.now()
+        expired = (now-self.measurement_stamp > GRIPPER_FEEDBACK_MAX_AGE_S if self.feedback_clock is None
+                   else not self.measurement_fresh(GRIPPER_FEEDBACK_MAX_AGE_S, now))
+        if (expired or
                 self.steady()-self.progress > GRIPPER_FEEDBACK_MAX_AGE_S):
             raise GripperFeedbackDelayed('GRIPPER_WAITING_FOR_FRESH_PDO')
 
     def target_feedback_ready(self):
+        now = self.now()
+        fresh = (now <= self.measurement_stamp + TARGET_FEEDBACK_MAX_AGE_S if self.feedback_clock is None
+                 else self.measurement_fresh(TARGET_FEEDBACK_MAX_AGE_S, now))
         return (self.progress is not None and self.steady() <= self.progress + TARGET_FEEDBACK_MAX_AGE_S
-                and self.now() <= self.measurement_stamp + TARGET_FEEDBACK_MAX_AGE_S)
+                and fresh)
 
     def require(self, groups, *, acquiring=False, max_age=ROS_FEEDBACK_TIMEOUT_S):
         obs = self.require_observation(max_age)
@@ -331,7 +444,11 @@ class SessionHealth:
         for layer in ('upper', 'middle', 'servo'):
             stamp, state = self.states.get(layer, (0., None))
             checked_at = self.now()
-            source_age = checked_at-stamp if state is not None else None
+            if state is not None and self.feedback_clock is not None:
+                seen, initial_age = self.state_steady[layer]
+                source_age = initial_age + (self.monotonic_ns() - seen)*1e-9
+            else:
+                source_age = checked_at-stamp if state is not None else None
             received = self.received.get(layer)
             receipt_age = self.steady()-received if received is not None else None
             if (state is None or not -FEEDBACK_CLOCK_SKEW_S <= source_age <= .2 or

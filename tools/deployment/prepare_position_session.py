@@ -62,7 +62,7 @@ def source_identity(path):
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
-def prepare(source,output,*,observation_only=False,with_impedance=False,execution_source=None,prediction_urdf=None,prediction_tool=None,waist_velocity_ratio=None,waist_feedforward_gain=0.):
+def prepare(source,output,*,observation_only=False,with_impedance=False,execution_source=None,prediction_urdf=None,prediction_tool=None,waist_velocity_ratio=None,waist_feedforward_gain=0.,with_feedback_clock=False):
     if (type(waist_feedforward_gain) not in (int,float) or not math.isfinite(waist_feedforward_gain)
             or not 0 <= waist_feedforward_gain <= .1):raise ValueError('WAIST_FEEDFORWARD_GAIN_INVALID')
     if waist_velocity_ratio is None:
@@ -74,6 +74,7 @@ def prepare(source,output,*,observation_only=False,with_impedance=False,executio
     if bool(prediction_urdf)!=bool(prediction_tool):raise ValueError('RIGID_PREDICTION_MODEL_AND_TOOL_REQUIRED')
     if prediction_urdf and observation_only:raise ValueError('RIGID_PREDICTION_REQUIRES_TARGET_STREAM')
     if observation_only and with_impedance:raise ValueError("IMPEDANCE_REQUIRES_FULL_SESSION")
+    if observation_only and with_feedback_clock:raise ValueError('FEEDBACK_CLOCK_REQUIRES_FULL_SESSION')
     source,output=Path(source).resolve(),Path(output).absolute()
     if not source.is_dir() or source==output or source in output.parents or output in source.parents:
         raise ValueError('POSITION_SOURCE_OUTPUT_OVERLAP_OR_MISSING')
@@ -170,6 +171,9 @@ def prepare(source,output,*,observation_only=False,with_impedance=False,executio
                 patches=(*patches,'hold_receive','follow_receive')
             subprocess.run(['patch','-p1','--batch','--forward','--fuzz=0','-i',str(ASSETS/'drive_fault_codes.patch')],cwd=stage/'src',check=True,capture_output=True,text=True)
             patches=(*patches,'drive_fault_codes')
+        if with_feedback_clock:
+            subprocess.run(['patch','-p1','--batch','--forward','--fuzz=0','-i',str(ASSETS/'feedback_clock.patch')],cwd=stage/'src',check=True,capture_output=True,text=True)
+            patches=(*patches,'feedback_clock')
         # Remove only patch-generated backups, retaining any pre-existing assets.
         for p in (stage/'src').rglob('*.orig'):
             if not (source/p.relative_to(stage/'src')).exists():p.unlink()
@@ -203,6 +207,7 @@ def prepare(source,output,*,observation_only=False,with_impedance=False,executio
             csp_diagnostics=dict(version=1,slots=[16,17,18,19],command_source='pre_send_pdo_buffer',
                 feedback_source='same_receive_attempt',sdo_reads_added=False,physical_units_verified=False),
             driver_started=False,hardware_commands_sent=False,full_build_verified=False,
+            monotonic_feedback=with_feedback_clock,
             csp_encoder=dict(position_counts_per_rev=262144,speed_counts_per_rev=65536,physical_units_verified=False),
             waist_units=dict(enabled=waist_velocity_ratio is not None,position_scale_changed=True,
                 physical_units_verified=False,motor_per_position_velocity=waist_velocity_ratio,
@@ -235,6 +240,7 @@ if __name__=='__main__':
     destination.add_argument('--output',type=Path,help='Explicit output for temporary checks or externally managed assembly')
     p.add_argument('--observation-only',action='store_true')
     p.add_argument('--with-impedance',action='store_true',help='Include optional backend; default execution mode remains position')
+    p.add_argument('--with-feedback-clock',action='store_true',help='Generate the experimental paired monotonic feedback interfaces')
     p.add_argument('--execution-source',type=Path,help='Reviewed Bindu native execution source directory; copied and hashed, never built or started here')
     p.add_argument('--prediction-urdf',type=Path,help='Reviewed actual kinematic URDF for rigid prediction; local generation only')
     p.add_argument('--prediction-tool',type=Path,help='Reviewed tool config selecting the two end frames; must accompany prediction-urdf')
@@ -242,4 +248,4 @@ if __name__=='__main__':
     p.add_argument('--waist-feedforward-gain',type=float,default=0.,help='Optional waist CSP 0x60B1 gain, 0..0.1; requires explicit velocity ratios; default preserves 0x60FF')
     a=p.parse_args()
     output=release_output(a.release_id) if a.release_id is not None else a.output
-    print(prepare(a.source,output,observation_only=a.observation_only,with_impedance=a.with_impedance,execution_source=a.execution_source,prediction_urdf=a.prediction_urdf,prediction_tool=a.prediction_tool,waist_velocity_ratio=a.waist_velocity_ratio,waist_feedforward_gain=a.waist_feedforward_gain))
+    print(prepare(a.source,output,observation_only=a.observation_only,with_impedance=a.with_impedance,execution_source=a.execution_source,prediction_urdf=a.prediction_urdf,prediction_tool=a.prediction_tool,waist_velocity_ratio=a.waist_velocity_ratio,waist_feedforward_gain=a.waist_feedforward_gain,with_feedback_clock=a.with_feedback_clock))

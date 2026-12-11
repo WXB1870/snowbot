@@ -1,0 +1,69 @@
+--- a/ctl_msgs/CMakeLists.txt
++++ b/ctl_msgs/CMakeLists.txt
+@@ -46,2 +46,3 @@
+   "msg/PositionSessionState.msg"
++  "srv/PositionFeedbackClock.srv"
+   DEPENDENCIES std_msgs geometry_msgs
+--- a/ctl_msgs/msg/PositionObservation.msg
++++ b/ctl_msgs/msg/PositionObservation.msg
+@@ -75,1 +75,3 @@
+ uint8 execution_mode
++# Steady time paired with pdo_age, in the servo host clock domain.
++int64 published_steady_ns
+--- a/ctl_msgs/msg/PositionSessionState.msg
++++ b/ctl_msgs/msg/PositionSessionState.msg
+@@ -21,1 +21,3 @@
+ uint64 rejected_sequence
++# Same steady clock domain as the PDO publisher. Zero for legacy receipts.
++int64 published_steady_ns
+--- /dev/null
++++ b/ctl_msgs/srv/PositionFeedbackClock.srv
+@@ -0,0 +1,5 @@
++---
++# The servo instance that published this clock exchange.
++uint64 boot_id
++int64 received_steady_ns
++int64 replied_steady_ns
+--- a/dual_arm_control/src/dual_arm_control/msgPublish.cpp
++++ b/dual_arm_control/src/dual_arm_control/msgPublish.cpp
+@@ -185,2 +185,3 @@
+         snowbot_ctl_msgs::msg::PositionSessionState m;m.header.stamp=this->now();m.layer="middle";m.wire_version=5;m.control_source="position";
++        m.published_steady_ns=now;
+         m.startup_complete=!ifInitTemp && !checkTemp;m.selected=position_gate_.selected();m.session=position_gate_.last().session;m.sequence=position_gate_.last().sequence;
+--- a/robot_control/src/robot_control/msgPublisher.cpp
++++ b/robot_control/src/robot_control/msgPublisher.cpp
+@@ -102,2 +102,3 @@
+         snowbot_ctl_msgs::msg::PositionSessionState m;m.header.stamp=this->now();m.layer="upper";m.wire_version=5;m.control_source=control_source_==ControlSource::Topic?"topic":"other";
++        m.published_steady_ns=now;
+         m.startup_complete=!ifInitTemp && !ifForceToRetZero;m.selected=position_gate_.selected();m.session=position_gate_.last().session;m.sequence=position_gate_.last().sequence;
+--- a/servo_control/include/ros_controller/rosLoop.h
++++ b/servo_control/include/ros_controller/rosLoop.h
+@@ -3,2 +3,3 @@
+ #include "position_session_contract.h"
++#include "snowbot_ctl_msgs/srv/position_feedback_clock.hpp"
+ #include "position_head.h"
+@@ -185,2 +186,3 @@
+         position_session::CommandGraph position_command_graph_;
++        rclcpp::Service<snowbot_ctl_msgs::srv::PositionFeedbackClock>::SharedPtr position_feedback_clock_;
+         uint64_t position_instance_id_=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+--- a/servo_control/src/ros_controller/rosLoop.cpp
++++ b/servo_control/src/ros_controller/rosLoop.cpp
+@@ -101,2 +101,10 @@
+     netCard_name=declare_parameter<std::string>("ethercat_interface",netCard_name);
++    // This endpoint reads host timing and the observation identity only.
++    using FeedbackClock = snowbot_ctl_msgs::srv::PositionFeedbackClock;
++    position_feedback_clock_=create_service<FeedbackClock>("/bindu/position/feedback_clock",
++        [this](const std::shared_ptr<FeedbackClock::Request>, std::shared_ptr<FeedbackClock::Response> response){
++            response->received_steady_ns=position_session::steady_ns();
++            response->boot_id=position_boot_id_;
++            response->replied_steady_ns=position_session::steady_ns();
++        });
+     // Independent non-RT observation publication, 100 Hz. Legacy publishing is untouched.
+@@ -123,2 +131,3 @@
+         m.header.stamp=this->now();m.boot_id=position_boot_id_;m.pdo_sample=s.sample;
++        m.published_steady_ns=now;
+         m.pdo_age=s.sampled_ns>0 && now>=s.sampled_ns ? (now-s.sampled_ns)*1e-9 : -1.;
+@@ -218,2 +227,3 @@
+         snowbot_ctl_msgs::msg::PositionSessionState m;m.header.stamp=this->now();m.layer="servo";m.wire_version=5;m.reference_mode=position_reference_mode_;m.rejected_session=position_rejected_session_;m.rejected_sequence=position_rejected_sequence_;m.control_source=impedance_enable_?"legacy_impedance":session_execution_mode_;
++        m.published_steady_ns=now;
+         m.startup_complete=position_startup_complete_ && !shutdown_mode_;m.selected=position_gate_.selected();m.session=position_gate_.last().session;m.sequence=position_gate_.last().sequence;

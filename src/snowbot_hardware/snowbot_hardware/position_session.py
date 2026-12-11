@@ -7,7 +7,7 @@ import resource
 from pathlib import Path
 
 from snowbot_hardware.protocol import CommandNotSent, SnowbotIO, GROUPS
-from snowbot_hardware.session import (CONTROL_GROUPS, CONTROL_NAMES, ROS_FEEDBACK_TIMEOUT_S,
+from snowbot_hardware.session import (CONTROL_GROUPS, CONTROL_NAMES, FeedbackClock, ROS_FEEDBACK_TIMEOUT_S,
                                       TARGET_FEEDBACK_MAX_AGE_S, SessionHealth, SourceEnvelope, new_session_id)
 from bindu_runtime.teleop_deployment import TARGET_STREAM_LIMIT_DEFAULTS, target_stream_limits
 from .parameters import load_parameters, load_prepare_position_tolerance, parameters_for
@@ -157,8 +157,25 @@ class PositionSessionDevices:
             ('arms', 'arm_receiver_node', '/robot_upperMonitor'),
             ('middle', 'mid_receiver_node', '/dual_arm_control_node'),
             ('head', 'servo_receiver_node', '/servo_node'))}
+        clock_fields = ['published_steady_ns' in msg.get_fields_and_field_types()
+                        for msg in (PositionObservation, PositionSessionState)]
+        if clock_fields[0] != clock_fields[1]:
+            raise ValueError('SNOWBOT_FEEDBACK_CLOCK_INCOMPATIBLE_MESSAGES')
+        clock = FeedbackClock() if clock_fields[0] else None
+        # Count receiver suspend time when aging remote evidence.
+        def feedback_now_ns():
+            return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+
         self.health = SessionHealth(node.now, execution_mode=node.snowbot_execution_mode,
-                                    on_stale=self.log_stale_observation)
+                                    on_stale=self.log_stale_observation, feedback_clock=clock,
+                                    monotonic_ns=feedback_now_ns)
+        if clock is not None:
+            from rclpy.clock import Clock, ClockType
+            from snowbot_ctl_msgs.srv import PositionFeedbackClock
+            self.clock_request = PositionFeedbackClock.Request
+            self.clock_client = node.create_client(PositionFeedbackClock, '/bindu/position/feedback_clock')
+            self.clock_pending = None
+            node.create_timer(.1, self.probe_feedback_clock, clock=Clock(clock_type=ClockType.STEADY_TIME))
         self.stale_reports = {}
         self.trajectory_limits = target_stream_limits({
             key: node.declare_parameter(key, default,
@@ -195,6 +212,9 @@ class PositionSessionDevices:
         self.io.prepare_replay = self.prepare_replay
         self.io.stop_confirmation_window = self.runtime_parameters['execution']['stop_confirmation_window_s']
         self.io.stop_confirmation_max_gap = TARGET_FEEDBACK_MAX_AGE_S
+        if clock is not None:
+            # A new lower-bound projection can understate the true gap.
+            self.io.stop_confirmation_max_gap -= clock.projection_uncertainty(ROS_FEEDBACK_TIMEOUT_S)
         self.io.stop_requires_arrival = False
         self.startup_hold_state = ('waiting' if self.io.command_enabled else 'disabled')
         self.startup_home = node.declare_parameter('startup_home', os.environ.get('SNOWBOT_STARTUP_HOME') == '1',
@@ -221,6 +241,31 @@ class PositionSessionDevices:
         node.create_subscription(PositionSessionState, '/bindu/position/servo_receipt', self.receive_receipt, 1)
         from std_srvs.srv import Trigger
         node.create_service(Trigger, 'execution/held_reference', self.read_held_reference)
+
+    def probe_feedback_clock(self):
+        sent = self.health.monotonic_ns()
+        if self.clock_pending is not None:
+            previous, started = self.clock_pending
+            if sent - started <= self.health.feedback_clock.max_calibration_age_ns:
+                return
+            self.clock_pending = None
+            self.clock_client.remove_pending_request(previous)
+        if self.clock_client.service_is_ready():
+            future = self.clock_client.call_async(self.clock_request())
+            self.clock_pending = future, sent
+            future.add_done_callback(self.receive_feedback_clock)
+
+    def receive_feedback_clock(self, future):
+        received = self.health.monotonic_ns()
+        if self.clock_pending is None or self.clock_pending[0] is not future:
+            return
+        _, sent = self.clock_pending
+        self.clock_pending = None
+        if future.cancelled() or future.exception() is not None:
+            return
+        reply = future.result()
+        self.health.feedback_clock.update(sent, reply.received_steady_ns,
+                                         reply.replied_steady_ns, received, reply.boot_id)
 
     def read_held_reference(self, request, reply):
         """Read the confirmed PAUSE point without acquiring or sending anything."""

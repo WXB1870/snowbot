@@ -64,6 +64,69 @@ def frame(sample=1, stamp=10., **changes):
 
 
 class SessionSensorBudgetTests(unittest.TestCase):
+    def test_monotonic_feedback_keeps_pause_proof_across_wall_clock_offset(self):
+        from snowbot_hardware.session import FeedbackClock, SessionHealth
+
+        local = [20_000_000_000]
+        wall = [100.]
+        clock = FeedbackClock()
+        # 0.2 ms outbound, 1.6 ms return, and a 15 s difference in clock origin.
+        self.assertTrue(clock.update(local[0]-2_000_000, 4_998_200_000,
+                                     4_998_400_000, local[0], 7))
+        health = SessionHealth(lambda: wall[0], steady=lambda: local[0]*1e-9,
+                               feedback_clock=clock, monotonic_ns=lambda: local[0])
+        header = S(stamp=S(sec=101, nanosec=0))
+        for layer in ('upper', 'middle', 'servo'):
+            self.assertTrue(health.state(layer, S(header=header, published_steady_ns=4_999_000_000,
+                layer=layer, instance_id=2, feedback_boot_id=7, wire_version=5, reference_mode=2,
+                startup_complete=True, feedback_ready=True, stop_policy='measured_hold',
+                control_source='topic' if layer == 'upper' else 'position')))
+        msg = S(header=header, published_steady_ns=4_999_000_000, boot_id=7, pdo_sample=102,
+                pdo_age=.001, wkc=67, expected_wkc=67, valid_mask=MASK, position=[.1]*20,
+                current=[0.]*20, speed=[0.]*20, status=[0x27]*20, session_selected=True,
+                session=3, command_sequence=4, session_reason=1, hold_valid=True, hold_sample=101,
+                hold_position=[.1]*16, hold_basis=0, reference_mode=2, segment_id=4,
+                trajectory_phase=4, reference_valid=True, output_valid=True)
+        _, _, stamp = health.observe(msg)
+        self.assertLessEqual(stamp, wall[0]-.002)  # The physical sample was 2 ms old.
+        self.assertIsNone(health.confirmed_hold((3, 5, 7, 100)))
+        self.assertIsNone(health.confirmed_hold((3, 4, 8, 100)))
+        self.assertEqual(health.hold_failure((3, 4, 7, 100)), '')
+        self.assertEqual(len(health.confirmed_hold((3, 4, 7, 100))), 16)
+
+        # A republished PDO with the same sample cannot overwrite stop evidence
+        # or extend the existing age budget.
+        wall[0] += 1.
+        local[0] += 39_000_000
+        duplicate = S(**{**vars(msg), 'published_steady_ns': 5_038_000_000, 'hold_valid': False})
+        health.observe(duplicate)
+        self.assertTrue(health.observation.hold_valid)
+        self.assertIsNone(health.confirmed_hold((3, 4, 7, 100)))
+        with patch.object(clock, 'calibration', None):
+            with self.assertRaisesRegex(ValueError, 'SESSION_STATE_INVALID:servo'):
+                health.state('servo', health.states['servo'][1])
+            health.states.pop('servo')
+            self.assertEqual(health.pause_instance('servo'), 2)
+        with self.assertRaisesRegex(ValueError, 'CLOCK_OUTSIDE_WINDOW'):
+            health.observe(S(**{**vars(msg), 'pdo_sample': 103, 'published_steady_ns': 4_800_000_000}))
+        with self.assertRaisesRegex(ValueError, 'CLOCK_OUTSIDE_WINDOW'):
+            health.observe(S(**{**vars(msg), 'pdo_sample': 103, 'published_steady_ns': 5_100_000_000}))
+        with self.assertRaisesRegex(ValueError, 'RESTART_RECONNECT_REQUIRED'):
+            health.observe(S(**{**vars(msg), 'boot_id': 8, 'pdo_sample': 103}))
+
+    def test_clock_calibration_rejects_delayed_reply_and_expires(self):
+        from snowbot_hardware.session import FeedbackClock
+
+        clock = FeedbackClock()
+        self.assertTrue(clock.update(2_000_000_000, 9_000_400_000, 9_000_450_000, 2_001_000_000, 7))
+        self.assertFalse(clock.update(2_010_000_000, 9_010_500_000, 9_010_600_000, 2_080_000_000, 7))
+        self.assertFalse(clock.update(1_990_000_000, 8_990_000_000, 8_990_000_000, 1_990_100_000, 7))
+        self.assertFalse(clock.update(2_100_000_000, 9_050_400_000, 9_050_450_000, 2_101_000_000, 7))
+        with self.assertRaisesRegex(ValueError, 'CLOCK_UNCONFIRMED'):
+            clock.max_age(9_001_000_000, 2_001_100_000, 8, budget=.1)
+        with self.assertRaisesRegex(ValueError, 'CLOCK_UNCONFIRMED'):
+            clock.max_age(9_501_000_000, 2_501_000_001, 7, budget=.1)
+
     def test_future_servo_timestamp_blocks_tracking_but_can_pause_the_same_session(self):
         from snowbot_hardware.position_session import PositionSessionDevices, PositionSessionIO
         from snowbot_hardware.protocol import GROUPS
